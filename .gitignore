@@ -1,0 +1,57 @@
+# R
+.Rhistory
+.RData
+.Ruserdata
+.Rproj.user/
+renv/library/
+renv/local/
+renv/cellar/
+renv/lock/
+renv/python/
+renv/staging/
+.Rprofile.user
+
+# Quarto
+/.quarto/
+*_files/
+*_cache/
+*_site/
+_freeze/
+_site/
+*.docx
+*.tex
+*.log
+*.aux
+site_libs/
+
+# Data
+data/
+
+# Serialised R objects
+output/rds/
+
+# Stan / CmdStan compiled objects
+*.o
+*.so
+*.dll
+*.d
+*.hpp
+code/stan/*/*
+!code/stan/*/*.stan
+
+# OS artefacts
+.DS_Store
+.DS_Store?
+Thumbs.db
+Desktop.ini
+$RECYCLE.BIN/
+
+# IDE / editor
+.vscode/
+.idea/
+*.swp
+*.swo
+*~
+
+.git_old/
+output/figures/

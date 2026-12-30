@@ -1,0 +1,3719 @@
+---
+title: "Experiment 2: Analyses"
+description: "Examines the model estimates from 02_modelling.R, visualises the data, tests assumptions, and reports the confirmatory and exploratory analyses of Experiment 2."
+author:
+  - name: Lukas J. Gunschera
+    orcid: 0000-0002-8241-0833
+    email: l.gunschera@outlook.com
+    corresponding: true
+    affiliation:
+      - ref: 1
+affiliations:
+  - id: 1
+    name: University of Cambridge
+    department: Medical Research Council Cognition and Brain Sciences Unit
+format:
+  html:
+    code-fold: true
+    toc: true
+editor: visual
+---
+
+```{r}
+#| label: setup-document
+#| include: false
+#| message: false
+#| cache: false
+
+# setup and seed
+source(here::here("code", "00_setup.R"))
+set.seed(777)
+
+# configure global output options for the document
+is_html <- knitr::is_html_output()
+knitr::opts_chunk$set(
+  eval = TRUE,
+  cache = FALSE,  # disable global caching by default
+  warning = FALSE,
+  error = FALSE,
+  message = FALSE,
+  echo = is_html,
+  fig.width = 7,
+  fig.height = 5,
+  dpi = 800,
+  dev = "ragg_png"  # use ragg_png for better rendering performance
+)
+
+# load dependencies
+pacman::p_load(gt, zoo, plm, glue, brms, ragg, here, nlme, knitr, purrr, dplyr, tidyr, knitr, Hmisc, effsize, viridis, stringr, rstatix, janitor, ggplot2, ggExtra, devtools, gtExtras, magrittr, hBayesDM, corrplot, extrafont, patchwork, ggpattern, bayesplot, tidybayes, lubridate, posterior, tidyverse, BayesFactor, systemfonts, cowplot)
+
+# load custom helper and plotting functions
+source(here::here("code", "functions", "fun_load_data.R"))
+source(here::here("code", "experiment2", "functions", "fun_plots.R"))
+source(here::here("code", "experiment2", "functions", "fun_helper.R"))
+source(here::here("code", "experiment2", "functions", "fun_descriptives.R"))
+
+# reproducible posterior sampling and recomputation, independent of chunk run order
+bf_posterior <- function(bf, iterations = 10000, index = 1, seed = 777) {
+  set.seed(seed)
+  BayesFactor::posterior(bf, iterations = iterations, index = index)
+}
+
+bf_recompute <- function(bf, iterations = 500000, seed = 777) {
+  set.seed(seed)
+  BayesFactor::recompute(bf, iterations = iterations)
+}
+
+# format a Bayes factor to three decimals (scientific notation for very large values)
+fmt_bf <- function(bf) {
+  if (length(bf) != 1 || is.na(bf)) return("NA")
+  if (bf >= 1000) {
+    e <- floor(log10(bf))
+    return(sprintf("%.3f × 10^%d^", bf / 10^e, e))
+  }
+  sprintf("%.3f", bf)
+}
+
+# evidence category for a BF10 (Lee & Wagenmakers)
+bf_evidence <- function(bf10) {
+  if (length(bf10) != 1 || is.na(bf10)) return("NA")
+  b <- if (bf10 >= 1) bf10 else 1 / bf10
+  strength <- as.character(cut(b, c(1, 3, 10, 30, 100, Inf),
+    labels = c("anecdotal", "moderate", "strong", "very strong", "extreme"),
+    right = FALSE, include.lowest = TRUE))
+  paste(strength, "evidence for the", if (bf10 >= 1) "alternative" else "null", "hypothesis")
+}
+
+# standardised coefficient (posterior median, 95% CI) for one term of a parameters::model_parameters table
+fmt_beta <- function(pars, term) {
+  row <- pars[grepl(paste0(term, "$"), pars$Parameter), , drop = FALSE]
+  if (nrow(row) != 1) return("NA")
+  sprintf("β = %.3f, 95%% CI [%.3f, %.3f]", row$Median, row$CI_low, row$CI_high)
+}
+
+# BF10 for one term of a top-down generalTestBF analysis (full model vs the model omitting the term)
+bf10_omit <- function(bf_top, term) {
+  omitted <- unlist(lapply(bf_top@numerator, BayesFactor:::whichOmitted, full = bf_top@denominator))
+  i <- which(omitted == term)
+  if (length(i) != 1) return(NA_real_)
+  1 / BayesFactor::extractBF(bf_top)$bf[i]
+}
+```
+
+```{r}
+cat("Document rendered at:", format(Sys.time(), "%Y-%m-%d %H:%M:%S"))
+```
+
+## Data
+
+Load the participant data and the model estimates from the shared data (data/shared/) with `code/functions/fun_load_data.R`. The model estimates were obtained with `02_modelling.R`.
+
+```{r}
+#| label: data-import
+
+# load individual-level model parameters from the winning model (m3)
+data_params <- load_parameters("experiment2")
+
+# load the full cleaned dataset including trial-level choice data
+data <- load_data("experiment2")
+```
+
+## Descriptive Statistics
+
+First, we have a closer look at the demographic data of participants to characterise the sample.
+
+### Participant characteristics and self-report measures
+
+Values for Table 1 (Experiment 2 columns), Table S8 and Fig. S31 (panel B). Helpers are in `code/experiment2/functions/fun_descriptives.R`. Group comparisons use the settings of the main analyses (prior scale 1/3) and are coded self-identified addiction minus control, as in the BSMAS group comparison (Supplement 13).
+
+```{r}
+#| label: scoring-checks
+
+# questionnaire totals: all items present, no missing answers, allowed values only, total = sum of items
+check_scale(data_params, "^bsmas_\\d{2}$",  6, 1:5, "bsmas_sum")
+check_scale(data_params, "^phq8_\\d{2}$",   8, 0:3, "phq8_sum")
+check_scale(data_params, "^gad7_\\d{2}$",   7, 0:3, "gad7_sum")
+check_scale(data_params, "^wsas5_\\d{2}$",  5, 0:8, "wsas5_sum")
+# BIS-R-21: given with a six-point scale (never to always) and without item 11 ("I buy things on impulse"),
+# so the total adds 20 items (possible range 20 to 120)
+check_scale(data_params, "^bisr21_\\d{2}_adj$", 20, 1:6, "bisr21_sum")
+```
+
+```{r}
+#| label: table1-exp2
+
+is_addiction <- data_params$group == "addiction"
+is_control   <- data_params$group == "control"
+cols_e2 <- list(All = rep(TRUE, nrow(data_params)), Control = is_control, `Self-identified addiction` = is_addiction)
+
+# Bayes factor for tables: as fmt_bf(), with the exponent as superscript (e.g. "BF10 = 1.175 × 10²⁷")
+fmt_bf_table <- function(bf) {
+  s <- fmt_bf(bf)
+  e <- regmatches(s, regexpr("(?<=\\^)-?[0-9]+(?=\\^$)", s, perl = TRUE))
+  if (length(e)) s <- sub("\\^-?[0-9]+\\^$", chartr("0123456789-", "⁰¹²³⁴⁵⁶⁷⁸⁹⁻", e), s)
+  paste("BF10 =", s)
+}
+
+# continuous variable: Bayesian independent-samples t-test with posterior median δ [95% CI] (addiction minus control)
+group_ttest <- function(x) {
+  bf    <- BayesFactor::ttestBF(x[is_addiction], x[is_control], rscale = 1/3)
+  delta <- bf_posterior(bf, iterations = 10000)[, "delta"]
+  ci    <- stats::quantile(delta, c(0.025, 0.975), names = FALSE)
+  dash(sprintf("%s; δ = %.3f [%.3f, %.3f]", fmt_bf_table(BayesFactor::extractBF(bf)$bf), stats::median(delta), ci[1], ci[2]))
+}
+
+# categorical variable: contingency-table Bayes factor with group totals fixed, as in the gender matching check
+group_table <- function(x) {
+  keep <- !is.na(x)
+  bf <- BayesFactor::contingencyTableBF(table(data_params$group[keep], as.character(x[keep])),
+                                        sampleType = "indepMulti", fixedMargin = "rows")
+  fmt_bf_table(BayesFactor::extractBF(bf)$bf)
+}
+
+# personal annual income in GBP: USD at the rate used in descriptive-stats-table, EUR at the rate used in Experiment 1
+income_gbp_e2 <- dplyr::case_when(
+  data_params$income_currency == "usd" ~ data_params$income_value * 0.73243115,
+  data_params$income_currency == "eur" ~ data_params$income_value * 0.85,
+  TRUE ~ data_params$income_value
+)
+
+# lifetime conditions
+neuro_any <- data_params$neuro_screening %in% TRUE
+mh_any    <- data_params$mh_screening %in% TRUE
+mh_e2 <- classify_conditions(
+  reported = mh_any,
+  ticked   = list(depression = data_params$mh_mdd, anxiety = data_params$mh_gad,
+                  bipolar = data_params$mh_bpd,   # mh_bpd is the bipolar disorder box
+                  ocd = data_params$mh_ocd, autism = data_params$mh_autism),
+  text     = data_params$mh_other
+)
+
+gender_e2    <- dplyr::recode(as.character(data_params$gender), female = "Female", male = "Male", nonbinary = "Non-binary")
+ethnicity_e2 <- tools::toTitleCase(as.character(data_params$ethnicity))
+
+table1_exp2 <- dplyr::bind_rows(
+  tab_row("N", "", by_cols(rep(TRUE, nrow(data_params)), cols_e2, function(i) as.character(sum(i))), ""),
+  num_rows(data_params$age, "Age (years)", cols_e2, stats = c("Mean (SD)", "Range"),
+           comparison = group_ttest(data_params$age)),
+  cat_rows(gender_e2, "Gender", cols_e2, levels = c("Female", "Male", "Non-binary"), comparison = group_table(gender_e2)),
+  cat_rows(ethnicity_e2, "Ethnicity (self-reported)", cols_e2, levels = c("Asian", "Black", "Mixed", "White", "Other"),
+           comparison = group_table(ethnicity_e2)),
+  # income is skewed, so the group comparison uses log(1 + income)
+  num_rows(income_gbp_e2, "Personal annual income (GBP)", cols_e2, stats = c("Median [IQR]", "Mean (SD)"),
+           comparison = paste("log(1 + income):", group_ttest(log1p(income_gbp_e2)))),
+  cat_rows(toupper(data_params$income_currency), "Income reported in (for the table note)", cols_e2, comparison = ""),
+  tab_row("Lifetime neurological condition", "Any", by_cols(neuro_any, cols_e2, fmt_n_pct), ""),
+  tab_row("Lifetime mental health or neurodevelopmental condition", "Any", by_cols(mh_any, cols_e2, fmt_n_pct),
+          group_table(mh_any)),
+  dplyr::bind_rows(lapply(names(mh_e2), function(k) {
+    tab_row("Lifetime mental health or neurodevelopmental condition", k, by_cols(mh_e2[[k]], cols_e2, fmt_n_pct), "")
+  }))
+)
+show_table(table1_exp2, "Table 1, Experiment 2: participant characteristics by group")
+```
+
+```{r}
+#| label: table-descriptives
+
+# We disregard the TikTok screen time readings (hh:mm), which were collected to check compliance.
+measures_e2 <- list(
+  `BSMAS, TikTok (6–30)`                         = data_params$bsmas_sum,
+  `WSAS, TikTok (0–40)`                          = data_params$wsas5_sum,
+  `PHQ-8 (0–24)`                                 = data_params$phq8_sum,
+  `GAD-7 (0–21)`                                 = data_params$gad7_sum,
+  `BIS-R-21, 20 items, six-point scale (20–120)` = data_params$bisr21_sum
+)
+stopifnot(!anyNA(unlist(measures_e2)))
+
+# established cut-offs, shown as n (%) under the measure
+cutoffs_e2 <- list(
+  `BSMAS, TikTok (6–30)` = list(`≥ 19 (risk of problematic use)` = data_params$bsmas_sum >= 19),
+  `WSAS, TikTok (0–40)`  = list(`10–20 (significant functional impairment)` = dplyr::between(data_params$wsas5_sum, 10, 20),
+                                `> 20 (moderately severe or worse)` = data_params$wsas5_sum > 20),
+  `PHQ-8 (0–24)`         = list(`≥ 10 (current depression)` = data_params$phq8_sum >= 10),
+  `GAD-7 (0–21)`         = list(`≥ 10 (probable generalised anxiety)` = data_params$gad7_sum >= 10)
+)
+
+tableS8_exp2 <- dplyr::bind_rows(lapply(names(measures_e2), function(k) {
+  num_rows(measures_e2[[k]], k, cols_e2, cutoffs = if (is.null(cutoffs_e2[[k]])) list() else cutoffs_e2[[k]],
+           comparison = group_ttest(measures_e2[[k]]))
+}))
+show_table(tableS8_exp2, "Table S8, Experiment 2: self-report measures by group")
+```
+
+```{r}
+#| label: fig-measures-correlations-exp2
+#| fig-cap: "Spearman correlations between self-report measures in Experiment 2, both groups pooled (descriptive)."
+#| fig-width: 6
+#| fig-height: 5
+
+cor_e2 <- data_params |>
+  dplyr::transmute(Age = age, `BSMAS TikTok` = bsmas_sum, `WSAS TikTok` = wsas5_sum, `PHQ-8` = phq8_sum,
+                   `GAD-7` = gad7_sum, `BIS-R-21` = bisr21_sum) |>
+  stats::cor(method = "spearman", use = "pairwise.complete.obs")
+
+gg_measures_cor_exp2 <- plot_cor_lower(cor_e2)
+saveRDS(gg_measures_cor_exp2, file = here::here("output", "rds", "gg_measures_cor_exp2.rds"))
+gg_measures_cor_exp2
+```
+
+Participants complete the effort-based decision-making task in both condition (devaluation, baseline). The below table illustrates the time from start of the task until end. This time excludes the instructions and calibration.
+
+To examine whether higher self-reported social media addiction was accompanied by impairment in everyday functioning, we correlate BSMAS scores with scores on the Work and Social Adjustment Scale (WSAS).
+
+```{r}
+#| label: bsmas-wsas-correlation
+#| cache: false
+
+# BSMAS and functional impairment (WSAS): Bayesian correlation, same settings as the main analyses
+ok_bw  <- stats::complete.cases(data_params$bsmas_sum, data_params$wsas5_sum)
+tbf_bw <- BayesFactor::correlationBF(data_params$bsmas_sum[ok_bw], data_params$wsas5_sum[ok_bw], rscale = 1/3)
+rho_bw <- as.vector(bf_posterior(tbf_bw, iterations = 10000)[, "rho"])
+
+c(n = sum(ok_bw))
+sprintf("rho = %.3f, 95%% CI [%.3f, %.3f], BF10 = %s",
+        median(rho_bw), quantile(rho_bw, 0.025), quantile(rho_bw, 0.975),
+        fmt_bf(BayesFactor::extractBF(tbf_bw)$bf))
+```
+
+```{r}
+#| label: task-duration
+#| echo: true
+#| warning: false
+#| message: false
+#| output: asis
+
+# compute per-session duration for each participant, excluding the calibration phase
+duration_results <- data$game_meta |>
+  dplyr::filter(task_condition != "calibration") |>
+  dplyr::group_by(subj_id, task_condition) |>
+  dplyr::summarise(
+    session_duration = sum(as.numeric(difftime(end_time, start_time, units = "mins"))),
+    .groups = "drop"
+  ) |>
+  dplyr::arrange(subj_id, task_condition) |>
+  dplyr::group_by(subj_id) |>
+  dplyr::filter(n() >= 2) |>
+  dplyr::mutate(session_order = row_number()) |>
+  dplyr::ungroup() |>
+  # summarise duration statistics overall and separately by session order (baseline = 1, devalued = 2)
+  dplyr::summarise(
+    mean_duration = mean(session_duration),
+    sd_duration = sd(session_duration),
+    min_duration = min(session_duration),
+    max_duration = max(session_duration),
+    mean_duration_baseline = mean(session_duration[session_order == 1]),
+    mean_duration_devalued = mean(session_duration[session_order == 2]),
+    sd_duration_baseline = sd(session_duration[session_order == 1]),
+    sd_duration_devalued = sd(session_duration[session_order == 2])
+  ) |>
+  dplyr::mutate(across(where(is.numeric), ~sprintf("%.3f", .)))
+
+duration_results |>
+  knitr::kable(
+    caption = "Session Duration Statistics (minutes)",
+    col.names = c(
+      "Mean", "SD", "Min", "Max",
+      "Mean Baseline", "Mean Devalued", "SD Baseline", "SD Devalued"
+    )
+  )
+```
+
+```{r}
+#| label: task-accepted-sucess-rate
+
+# rate of accepted challenges
+data$game |>
+  dplyr::filter(phase == "game") |>
+  # accepted trials
+  dplyr::filter(choice == 1) |>
+  group_by(subj_id) |>
+  reframe(prop_accept = n() / 64) |>
+  reframe(mean_prop_accept = mean(prop_accept)*100,
+          sd_prop_accept = sd(prop_accept)*100,
+          min_prop_accept = min(prop_accept),
+          max_prop_accept = max(prop_accept))
+
+# successrate of accepted challenges
+p_succ <- data$game |>
+  dplyr::filter(phase == "game") |>
+  # accepted trials
+  dplyr::filter(choice == 1) |>
+  dplyr::group_by(subj_id) |>
+  reframe(prop_success = sum((goalClicks - clicks) <= 0) / n()) |>
+  reframe(mean_prop_sucess = mean(prop_success)*100,
+          sd_prop_sucess = sd(prop_success)*100)
+
+knitr::kable(p_succ, digits = 3)
+```
+
+The modeling procedure utilises all trials without regard for the fact whether participants accept trials that they end up failing. A look at the data reveals that participants fail close to no offers that they accept: `r sprintf("%.3f", p_succ[1])`
+
+Examine trial behaviour on a condition basis.
+
+```{r}
+#| label: acceptance-bayestest
+
+# calculate acceptance proportions per participant
+acceptance_props <- data$game |>
+  dplyr::filter(phase == "game") |>
+  dplyr::filter(task_condition %in% c("baseline", "devalued")) |>
+  dplyr::filter(choice == 1) |>
+  dplyr::group_by(subj_id, task_condition) |>
+  dplyr::summarise(
+    prop_accept = n() / 32,  # 32 trials per condition
+    .groups = "drop"
+  ) |>
+  tidyr::pivot_wider(
+    names_from = task_condition,
+    values_from = prop_accept,
+    values_fill = 0 # put zero for participants accepting no trials (all participants accepted some across entire study)
+  )
+
+# calculate means for reporting
+baseline_mean <- mean(acceptance_props$baseline, na.rm = TRUE) * 100
+devalued_mean <- mean(acceptance_props$devalued, na.rm = TRUE) * 100
+
+data.frame(
+  condition = c("baseline", "devalued"),
+  mean = 100 * c(mean(acceptance_props$baseline), mean(acceptance_props$devalued)),
+  sd = 100 * c(sd(acceptance_props$baseline), sd(acceptance_props$devalued)),
+  min = 100 * c(min(acceptance_props$baseline), min(acceptance_props$devalued)),
+  max = 100 * c(max(acceptance_props$baseline), max(acceptance_props$devalued)),
+  n_none = c(sum(acceptance_props$baseline == 0), sum(acceptance_props$devalued == 0))
+) |>
+  knitr::kable(digits = 3)
+c(n = nrow(acceptance_props), n_none_both = sum(acceptance_props$baseline == 0 & acceptance_props$devalued == 0))
+
+# Bayesian paired t-test
+bf_result <- ttestBF(
+  x = acceptance_props$baseline,
+  y = acceptance_props$devalued,
+  paired = TRUE,
+  rscale = 1/3
+)
+
+# extract results
+bf_value <- extractBF(bf_result)[1, "bf"]
+bf_value
+
+# extract the posterior samples
+posterior_samples <- bf_posterior(bf_result, iterations = 10000)
+
+# get median effect size
+median_effect <- median(posterior_samples[, "delta"])
+
+# get 95% credible interval
+credible_interval <- quantile(posterior_samples[, "delta"], probs = c(0.025, 0.975))
+```
+
+The ***BF10*** **of `r fmt_bf(bf_value)`** indicates `r bf_evidence(bf_value)` that acceptance rates did not differ between the baseline and devalued conditions within subjects. The median standardised effect size was `r sprintf("%.3f", median_effect)`, and the *95% Credible Interval* of the condition difference ranges from `r sprintf("%.3f", credible_interval[1])` to `r sprintf("%.3f", credible_interval[2])`.
+
+```{r}
+#| label: acceptance-bayestest-groups
+
+# calculate overall acceptance proportions for each subject (collapsing across conditions)
+acceptance_overall <- data$game |>
+  dplyr::filter(phase == "game") |>
+  dplyr::filter(task_condition %in% c("baseline", "devalued")) |>
+  dplyr::group_by(subj_id, group) |>
+  dplyr::summarise(
+    prop_accept = sum(choice == 1, na.rm = TRUE) / 64,  # 64 total trials (32+32)
+    .groups = "drop"
+  )
+
+# extract data for each group
+addiction_props <- acceptance_overall |>
+  dplyr::filter(group == "addiction") |>
+  dplyr::pull(prop_accept)
+
+control_props <- acceptance_overall |>
+  dplyr::filter(group == "control") |>
+  dplyr::pull(prop_accept)
+
+# means for reporting
+addiction_mean <- mean(addiction_props) * 100
+control_mean <- mean(control_props) * 100
+
+
+bf_result <- ttestBF(
+  x = addiction_props,
+  y = control_props,
+  paired = FALSE,
+  rscale = 1/3
+)
+
+# Extract results
+bf_value <- extractBF(bf_result)[1, "bf"]
+bf_value
+
+# extract the posterior samples
+posterior_samples <- bf_posterior(bf_result, iterations = 10000)
+
+# get median effect size
+median_effect <- median(posterior_samples[, "delta"])
+
+# get 95% credible interval
+credible_interval <- quantile(posterior_samples[, "delta"], probs = c(0.025, 0.975))
+```
+
+The ***BF10*** **of `r fmt_bf(bf_value)`** for the group difference in acceptance rates (addiction: `r sprintf("%.3f", addiction_mean)`%; control: `r sprintf("%.3f", control_mean)`%) indicates `r bf_evidence(bf_value)`. The median standardised effect size (addiction − control) was `r sprintf("%.3f", median_effect)`, and the *95% Credible Interval* ranges from `r sprintf("%.3f", credible_interval[1])` to `r sprintf("%.3f", credible_interval[2])`.
+
+Participants behaviour on the task is presented below.
+
+```{r}
+#| label: plot-task-descriptives
+
+# accepted challenges plot
+acceptance_plot <- task_plot(data$game,
+                             main_title = "",
+                             plot_type = "line_plot",
+                             arrange_cols = 0, arrange_rows = 0) +
+  labs(x = "Effort level", y = "Acceptance probability (SE)") +
+  theme_custom()
+
+acceptance_plot
+
+# save rds
+saveRDS(acceptance_plot, here::here("output", "rds", "gg_taskbehaviour_exp2.rds"))
+
+# save ggplot
+ggsave(
+  acceptance_plot,
+  filename = here::here("output", "figures", "experiment2", "task_behaviour.png"),
+  width = 7,
+  height = 5,
+  dpi = 800,
+  background = "white"
+)
+```
+
+# Matching
+
+We matched the addiction and no-addiction groups on age and gender. To confirm this, we perform the relevant statistical tests below.
+
+```{r}
+
+# bayesian independent-samples t-test for age
+tbf_age <- BayesFactor::ttestBF(
+  formula = age ~ group,
+  data = data_params,
+  rscale = 1/3
+)
+
+print(tbf_age)
+
+# build a 2x2 contingency table of group by gender for the chi-square analogue
+gender_table <- table(data_params$group, data_params$gender)
+
+# totals (row margins) are fixed by design, which matches the matched-sample setup
+tbf_gender <- BayesFactor::contingencyTableBF(
+  gender_table,
+  sampleType = "indepMulti",
+  fixedMargin = "rows"
+)
+
+print(tbf_gender)
+```
+
+The results indicate that the matching procedure was successful, and the groups do not differ on age or gender.
+
+# Task Validation
+
+First, we validate the effort-expenditure task. To this end, we reproduce the expected effort discounting effects using a mixed-effects analysis of variance on the mean proportion of trials accepted per participant, as a function of effort and reward levels.
+
+```{r}
+#| label: task-validation-anova
+#| echo: false
+#| warning: false
+#| message: false
+#| output: asis
+
+# aggregate to mean acceptance rate per participant, effort level, and reward level
+choice_data <- data$modelling_data |>
+  dplyr::group_by(subjID, effort_a, amount_a) |>
+  dplyr::summarize(mean_choice = mean(choice))
+
+# fit a linear mixed-effects model with random intercepts per subject and a full factorial design
+anov_ebdm <- anova(nlme::lme(mean_choice ~ effort_a * amount_a, random= ~1|subjID, data = choice_data))
+```
+
+The ANOVA revealed significant main effects of effort (*F*(1, `r anov_ebdm$denDF[2]`) = `r round(anov_ebdm[2, "F-value"], 3)`, *p* \< .0001) and reward (*F*(1, `r anov_ebdm$denDF[3]`) = `r round(anov_ebdm[3, "F-value"], 3)`, *p* \< .0001), as well as a significant interaction (*F*(1, `r anov_ebdm$denDF[4]`) = `r round(anov_ebdm[4, "F-value"], 3)`, *p* \< .0001).
+
+Below we perform post-hoc ANOVAs for the individual effort and reward levels.
+
+```{r}
+#| label: task-validation-posthoc
+#| echo: false
+#| warning: false
+
+# extract sorted unique levels of effort and reward for indexing in the post-hoc tests
+effort_levels <- choice_data$effort_a |> unique() |> sort()
+amount_levels <- choice_data$amount_a |> unique() |> sort()
+
+# post-hoc anova: effect of effort at each reward level separately
+anov_effort_1 <- anova(lme(mean_choice ~ effort_a, random= ~1|subjID, data = choice_data |>
+            dplyr::filter(amount_a == amount_levels[1])))
+anov_effort_2 <- anova(lme(mean_choice ~ effort_a, random= ~1|subjID, data = choice_data |>
+            dplyr::filter(amount_a == amount_levels[2])))
+anov_effort_3 <- anova(lme(mean_choice ~ effort_a, random= ~1|subjID, data = choice_data |>
+            dplyr::filter(amount_a == amount_levels[3])))
+anov_effort_4 <- anova(lme(mean_choice ~ effort_a, random= ~1|subjID, data = choice_data |>
+            dplyr::filter(amount_a == amount_levels[4])))
+
+# post-hoc anova: effect of reward at each effort level separately
+anov_reward_1 <- anova(lme(mean_choice ~ amount_a, random = ~1|subjID, data = choice_data |>
+            dplyr::filter(effort_a == effort_levels[1])))
+anov_reward_2 <- anova(lme(mean_choice ~ amount_a, random = ~1|subjID, data = choice_data |>
+            dplyr::filter(effort_a == effort_levels[2])))
+anov_reward_3 <- anova(lme(mean_choice ~ amount_a, random = ~1|subjID, data = choice_data |>
+            dplyr::filter(effort_a == effort_levels[3])))
+anov_reward_4 <- anova(lme(mean_choice ~ amount_a, random = ~1|subjID, data = choice_data |>
+            dplyr::filter(effort_a == effort_levels[4])))
+```
+
+Post-hoc analyses confirmed that effort significantly reduced acceptance rates at each reward level (all *p*s \< .0001): reward level 1 (*F*(1, `r anov_effort_1$denDF[2]`) = `r round(anov_effort_1[2, "F-value"], 3)`), reward level 2 (*F*(1, `r anov_effort_2$denDF[2]`) = `r round(anov_effort_2[2, "F-value"], 3)`), reward level 3 (*F*(1, `r anov_effort_3$denDF[2]`) = `r round(anov_effort_3[2, "F-value"], 3)`), and reward level 4 (*F*(1, `r anov_effort_4$denDF[2]`) = `r round(anov_effort_4[2, "F-value"], 3)`). Similarly, reward amount significantly increased acceptance rates at each effort level (all *p*s \< .0001): effort level 1 (*F*(1, `r anov_reward_1$denDF[2]`) = `r round(anov_reward_1[2, "F-value"], 3)`), effort level 2 (*F*(1, `r anov_reward_2$denDF[2]`) = `r round(anov_reward_2[2, "F-value"], 3)`), effort level 3 (*F*(1, `r anov_reward_3$denDF[2]`) = `r round(anov_reward_3[2, "F-value"], 3)`), and effort level 4 (*F*(1, `r anov_reward_4$denDF[2]`) = `r round(anov_reward_4[2, "F-value"], 3)`).
+
+```{r}
+#| label: fig-acceptance-line
+#| fig-cap: "Acceptance proportion across effort levels for different reward levels (line plot)"
+#| fig-width: 6
+#| fig-height: 4
+
+# line plot showing the continuous effort discounting effect across reward levels
+acceptance_line <- task_plot(
+  data$modelling_data,
+  main_title = "",
+  plot_type = "line_plot",
+  arrange_cols = 0,
+  arrange_rows = 0
+) + theme_custom() +
+  labs(x = "Effort level", y = "Acceptance probability (SE)")
+
+print(acceptance_line)
+```
+
+```{r}
+#| label: fig-acceptance-bar
+#| fig-cap: "Acceptance proportion by effort level for each reward level (bar plots)"
+#| fig-width: 8
+#| fig-height: 6
+
+# bar plots arranged in a 2x2 grid, one panel per reward level
+acceptance_bar <- task_plot(
+  data$modelling_data,
+  main_title = "",
+  plot_type = "bar_plot",
+  arrange_cols = 2,
+  arrange_rows = 2
+)
+
+print(acceptance_bar)
+
+saveRDS(acceptance_bar, here::here("output", "rds", "gg_taskbehaviour_exp2_bar.rds"))
+
+ggsave(
+  acceptance_bar,
+  filename = here::here("output", "figures", "experiment2", "task_behaviour_bar.png"),
+  width = 8,
+  height = 6,
+  dpi = 800,
+  background = "white"
+)
+```
+
+@fig-acceptance-line illustrates that participants were less likely to accept offers with increasing effort. The bar plots in @fig-acceptance-bar further show that acceptance rates were the highest for higher reward levels, and how acceptance decreased within each reward level as a function of increasing effort.
+
+# Manipulation Check
+
+Critical for the present experiment was the devaluation manipulation. We observed large effect sizes on self-reported liking in a pilot study for the combination of no colour and no sound in particular. In the below, we examine whether this manipulation was also effective in the test dataset examining self-reported levels of liking between the two conditions (baseline/devalued).
+
+```{r}
+#| label: manipulation-check
+
+# compute descriptive statistics for self-reported liking in each condition
+mean(data_params$liking_b)
+sd(data_params$liking_b)
+mean(data_params$liking_d)
+sd(data_params$liking_d)
+
+# bayesian paired t-test comparing liking between baseline and devaluation conditions
+tbf_att <- BayesFactor::ttestBF(
+  x = data_params$liking_b,
+  y = data_params$liking_d,
+  paired = TRUE,
+  rscale = 1/3
+)
+
+# extract the bayes factor (bf10: evidence for h1 over h0)
+bf10_att <- extractBF(tbf_att)$bf
+
+# draw mcmc posterior samples to characterise the posterior distribution
+posterior_samples_att <- bf_posterior(tbf_att, iterations = 10000)
+
+# extract the standardised effect size (delta) from posterior samples
+delta_samples_att <- posterior_samples_att[, "delta"]
+
+# compute the 95% credible interval for delta
+credible_interval_att <- quantile(posterior_samples_att[, "delta"], probs = c(0.025, 0.975))
+
+# summarise the posterior distribution of the effect size
+delta_mean <- mean(delta_samples_att)
+delta_median <- median(delta_samples_att)
+delta_sd <- sd(delta_samples_att)
+delta_ci <- quantile(delta_samples_att, probs = c(0.025, 0.975))
+```
+
+The ***BF10*** **of `r fmt_bf(bf10_att)`** indicates `r bf_evidence(bf10_att)` that *liking* is different between the baseline and the devaluation condition within subjects. The *95% Credible Interval* of the condition difference ranges from `r sprintf("%.3f", credible_interval_att[1])` to `r sprintf("%.3f", credible_interval_att[2])`.
+
+*Delta (δ)* for difference in self-reported liking between the baseline and devalued condition is **`r sprintf("%.3f", delta_median)`** with a 95% Credible Interval ranging from `r sprintf("%.3f", delta_ci[1])` to `r sprintf("%.3f", delta_ci[2])`.
+
+```{r}
+#| label: fig-manipulation-check
+#| fig-cap: "Liking difference between baseline and devaluation condition."
+#| fig-width: 8
+#| fig-height: 6
+
+# pre-compute condition medians for the median indicator points on the plot
+medians <- data_params |>
+  tidyr::pivot_longer(cols = c(liking_b, liking_d),
+               names_to = "condition",
+               values_to = "liking") |>
+  group_by(condition) |>
+  dplyr::summarise(median_val = median(liking, na.rm = TRUE))
+
+# density plot overlaid with credible interval bands and median points
+ggplot_liking_dens <- data_params |>
+  tidyr::pivot_longer(cols = c(liking_b, liking_d),
+               names_to = "condition",
+               values_to = "liking") |>
+  ggplot2::ggplot(aes(x = liking, fill = condition, group = condition)) +
+  ggplot2::geom_density(alpha = .7, outline.type = "lower", colour = NA) +
+  # add interval bands below the density curve (66%, 95% credible intervals)
+  ggdist::stat_interval(
+    aes(y = -0.02, colour = condition),
+    position = position_dodge(width = 0.035),
+    orientation = "horizontal",
+    linewidth = 3,
+    alpha = 0.3,
+    show.legend = FALSE
+  ) +
+  # overlay median points using pre-calculated values to avoid position jitter
+  geom_point(
+    data = medians,
+    aes(x = median_val, y = -0.02, fill = condition, colour = condition),
+    size = 2,
+    shape = 19,
+    alpha = 1,
+    stroke = 1,
+    position = position_dodge(width = 0.035, orientation = "y"),
+    inherit.aes = FALSE,
+    show.legend = FALSE
+  ) +
+  scale_fill_viridis_d(option = "magma", begin = 0.3, end = 0.7, name = NULL, labels = c("liking_b" = "Baseline", "liking_d" = "Devalued")) +
+  scale_colour_viridis_d(option = "magma", begin = 0.3, end = 0.7, name = NULL, labels = c("liking_b" = "Baseline", "liking_d" = "Devalued")) +
+  labs(x = "Self-reported liking", y = "Density", fill = "Condition") +
+  scale_x_continuous(limits = c(0, 7), breaks = seq(0,7,1)) +
+  scale_y_continuous(limits = c(-0.03, NA), breaks = seq(0, 0.5, 0.1)) +
+  theme_custom() +
+  theme(legend.title = element_blank(),
+        legend.position = c(0.1, 0.9),
+        legend.background = element_blank(),
+        legend.key = element_blank())
+
+# return plot
+print(ggplot_liking_dens)
+
+saveRDS(ggplot_liking_dens, here::here("output", "rds", "gg_liking_exp2.rds"))
+
+# save high-resolution figure to the output directory
+ggplot2::ggsave(
+  filename = here::here("output", "figures", "experiment2", "fig-liking-manipulation.png"),
+  plot = ggplot_liking_dens,
+  width = 8,
+  height = 6,
+  dpi = 600
+)
+```
+
+@fig-manipulation-check illustrates the distribution of self-reported liking in the baseline and devaluation conditions. The devaluation manipulation was successful, with participants reporting substantially lower liking in the devaluation condition compared to the baseline condition.
+
+# Main Analyses
+
+## Hypothesis 1
+
+*Hypothesis 1:* *Wanting* (acceptance bias parameter) is higher for Baseline than for Devaluation condition.
+
+Below, I perform a Bayesian paired samples t-test on the choice bias parameter (a), testing for differences between the baseline and devaluation condition within all subjects.
+
+```{r}
+#| label: hypothesis1-test
+#| tbl-cap: "Bayesian paired t-test for wanting (a parameter) between baseline and devaluation conditions"
+#| cache: false
+
+# bayesian paired t-test: within-subject comparison of the acceptance bias (α) between baseline and devaluation conditions
+tbf_h1 <- BayesFactor::ttestBF(
+  x = data_params$a_baseline,
+  y = data_params$a_devalued,
+  paired = TRUE,
+  rscale = 1/3
+)
+
+# extract the bayes factor (bf10)
+bf10_h1 <- extractBF(tbf_h1)$bf
+
+# draw mcmc samples from the posterior to characterise uncertainty
+posterior_samples_h1 <- bf_posterior(tbf_h1, iterations = 10000)
+
+# isolate the standardised effect size (delta) column from the posterior matrix
+delta_samples_h1 <- posterior_samples_h1[, "delta"]
+
+# 95% credible interval on the effect size
+credible_interval_h1 <- stats::quantile(posterior_samples_h1[, "delta"], probs = c(0.025, 0.975))
+
+# compute summary statistics for inline reporting
+delta_mean <- mean(delta_samples_h1)
+delta_median <- median(delta_samples_h1)
+delta_sd <- sd(delta_samples_h1)
+delta_ci <- quantile(delta_samples_h1, probs = c(0.025, 0.975))
+```
+
+The ***BF10*** **of `r fmt_bf(bf10_h1)`** indicates `r bf_evidence(bf10_h1)` that *wanting* is the same for the baseline and devalued conditions within subjects. The *95% Credible Interval* of the condition difference ranges from `r sprintf("%.3f", credible_interval_h1[1])` to `r sprintf("%.3f", credible_interval_h1[2])`.
+
+*Delta (δ)* for the within-subject difference in wanting (acceptance bias parameter) between the baseline and devalued condition is **`r sprintf("%.3f", delta_median)`** with a 95% Credible Interval ranging from `r sprintf("%.3f", delta_ci[1])` to `r sprintf("%.3f", delta_ci[2])`.
+
+@fig-h1-prior-posterior below illustrates the prior and posterior density for Hypothesis 1.
+
+```{r}
+#| label: fig-h1-prior-posterior
+#| fig-cap: "Prior and posterior density for Hypothesis 1."
+#| fig-width: 8
+#| fig-height: 6
+
+# generate the theoretical prior density (cauchy with rscale = 1/3) across a range of delta values
+delta_range <- seq(-3, 3, length.out = 1000)
+prior_density <- dcauchy(delta_range, location = 0, scale = 1/3)
+
+plot_data <- data.frame(
+  delta = delta_range,
+  prior = prior_density
+)
+
+# overlay empirical posterior density (from mcmc samples) against the theoretical prior
+ggplot_h1 <- ggplot() +
+  # posterior distribution estimated from mcmc samples
+  geom_density(data = data.frame(delta = delta_samples_h1),
+               aes(x = delta_samples_h1, fill = "Posterior"),
+               alpha = 0.7,
+               colour = NA) +
+  # prior distribution as a line
+  geom_line(data = plot_data,
+            aes(x = delta, y = prior, color = "Prior"),
+            linewidth = 1, linetype = "twodash") +
+  scale_fill_viridis_d(option = "magma", begin = 0.3, end = 0.7, name = NULL) +
+  scale_colour_viridis_d(option = "magma", begin = 0.9, end = 0.8, name = NULL, direction = -1) +
+  labs(x = "Effect size (δ)",
+       y = "Density",
+       title = "") +
+  scale_x_continuous(limits = c(-1,1)) +
+  theme_custom() +
+  theme(legend.title = element_blank(),
+        legend.position = c(0.9, 0.8),
+        legend.background = element_blank(),
+        legend.key = element_blank())
+
+print(ggplot_h1)
+
+# save high-resolution figure
+ggsave(
+  filename = here::here("output", "figures", "experiment2", "analyses", "fig-h1-prior-posterior.png"),
+  plot = ggplot_h1,
+  width = 8,
+  height = 6,
+  dpi = 600
+)
+```
+
+@fig-h1-distribution below illustrates the distribution of the acceptance bias parameter estimated for the addiction and control groups.
+
+```{r}
+#| label: fig-h1-distribution
+#| fig-cap: "Prior and posterior density for Hypothesis 1."
+#| fig-width: 8
+#| fig-height: 6
+
+# pre-compute medians per condition for the median indicator points
+medians <- data_params |>
+  pivot_longer(cols = c(a_devalued, a_baseline),
+               names_to = "condition",
+               values_to = "acceptance_bias") |>
+  group_by(condition) |>
+  dplyr::summarise(median_val = median(acceptance_bias, na.rm = TRUE))
+
+# density plot of the acceptance bias parameter, split by condition
+ggplot_h1_dens <- data_params |>
+  pivot_longer(cols = c(a_devalued, a_baseline),
+               names_to = "condition",
+               values_to = "acceptance_bias") |>
+  ggplot2::ggplot(aes(x = acceptance_bias, fill = condition, colour = condition)) +
+  ggplot2::geom_density(alpha = .7, outline.type = "lower", colour = NA) +
+  # credible interval bands positioned below the density curves
+  ggdist::stat_interval(
+    aes(y = -0.015),
+    position = position_dodge(width = 0.02),
+    orientation = "horizontal",
+    linewidth = 3,
+    alpha = 0.4,
+    show.legend = FALSE
+  ) +
+  # median indicator points using pre-calculated values
+  geom_point(
+    data = medians,
+    aes(x = median_val, y = -0.015, fill = condition, colour = condition),
+    size = 2,
+    shape = 19,
+    alpha = 1,
+    stroke = 1,
+    position = position_dodge(width = 0.02, orientation = "y"),
+    inherit.aes = FALSE,
+    show.legend = FALSE
+  ) +
+  labs(x = "Wanting (α)", y = "Density", fill = "Condition") +
+  scale_x_continuous(limits = c(-6, 6)) +
+  theme_custom() +
+  scale_fill_viridis_d(option = "magma", begin = 0.3, end = 0.7, name = NULL, labels = c("a_baseline" = "Baseline", "a_devalued" = "Devalued")) +
+  scale_colour_viridis_d(option = "magma", begin = 0.3, end = 0.7, name = NULL, labels = c("a_baseline" = "Baseline", "a_devalued" = "Devalued")) +
+  scale_y_continuous(limits = c(-0.02, NA)) +
+  theme(legend.title = element_blank(),
+        legend.position = c(0.15, 0.925),
+        legend.background = element_blank(),
+        legend.key = element_blank())
+
+print(ggplot_h1_dens)
+
+saveRDS(ggplot_h1_dens, here::here("output", "rds", "gg_wanting_exp2.rds"))
+
+# save high-resolution figure
+ggplot2::ggsave(
+  filename = here::here("output", "figures", "experiment2", "fig-h1-acceptance-bias-distribution.png"),
+  plot = ggplot_h1_dens,
+  width = 8,
+  height = 6,
+  dpi = 800
+)
+```
+
+The distributions show the densities of wanting parameter estimates for the baseline (`r medians$median_val[1] |> round(3)`) and devalued condition (`r medians$median_val[2] |> round(3)`).
+
+### Hypothesis 1: control variables
+
+Below, I examine whether the absence of a difference in *wanting* (acceptance bias) between the baseline and devalued condition changes when accounting for *age* and *gender*.
+
+```{r}
+#| label: h1-control-demo
+#| cache: false
+#| warning: false
+#| message: false
+#| output: false
+
+# long format: one row per participant and condition
+d_want2 <- data_params |>
+  dplyr::select(subj_id, age, gender, a_baseline, a_devalued) |>
+  tidyr::pivot_longer(
+    cols = c(a_baseline, a_devalued),
+    names_to = "condition",
+    names_prefix = "a_",
+    values_to = "a"
+  ) |>
+  dplyr::mutate(
+    subj_id   = factor(subj_id),
+    condition = factor(condition, levels = c("devalued", "baseline")),
+    gender    = factor(gender),
+    age_z     = as.numeric(scale(age)),
+    a_z       = as.numeric(scale(a))   # across both conditions, not within
+  ) |>
+  as.data.frame()
+
+# fit Bayesian mixed model with age and gender as covariates
+model_want2_demographic <- brms::brm(
+  a_z ~ condition + age_z + gender + (1|subj_id),
+  data = d_want2,
+  family = gaussian(),
+  prior = c(
+    prior(normal(0, 5), class = "b"),
+    prior(cauchy(0, 2), class = "sd")
+  ),
+  chains = 4,
+  iter = 10000,
+  warmup = 500,
+  cores = 4,
+  seed = 777,
+  control = list(max_treedepth = 15, adapt_delta = 0.95)
+)
+
+# standardised coefficients (model fitted on standardised variables, so no refit is needed)
+set.seed(777)
+pars_want2 <- parameters::model_parameters(
+  model_want2_demographic, ci = 0.95, centrality = "median"
+)
+
+# Bayes factors: full model vs model omitting each term
+set.seed(777)
+bf_top_want2 <- BayesFactor::generalTestBF(
+  a_z ~ condition + age_z + gender + subj_id,
+  data = d_want2,
+  whichRandom = "subj_id",
+  neverExclude = "subj_id",
+  whichModels = "top",
+  rscaleFixed = (1/3) / sqrt(2),
+  rscaleCont  = 1/3,
+  progress = FALSE
+)
+bf_top_want2 <- bf_recompute(bf_top_want2, iterations = 500000)
+```
+
+```{r}
+#| label: h1-control-demo-print
+
+print(pars_want2, digits = 3, ci_digits = 3)
+bf_top_want2
+sprintf("%.3f", 1 / BayesFactor::extractBF(bf_top_want2)$bf)   # BF10 in the order shown in bf_top_want2
+```
+
+After adjusting for *age* and *gender*, the condition effect on *wanting* (baseline − devalued) was `r fmt_beta(pars_want2, "conditionbaseline")`, BF10 = `r fmt_bf(bf10_omit(bf_top_want2, "condition"))` (`r bf_evidence(bf10_omit(bf_top_want2, "condition"))`). For *age*, `r fmt_beta(pars_want2, "age_z")`, BF10 = `r fmt_bf(bf10_omit(bf_top_want2, "age_z"))`; for *gender* (male vs female), `r fmt_beta(pars_want2, "gendermale")`, with BF10 = `r fmt_bf(bf10_omit(bf_top_want2, "gender"))` for gender as a whole.
+
+### Explore Hypothesis 1
+
+We also explored whether wanting for TikTok rewards differed between the addiction and control group at baseline.
+
+```{r}
+#| label: hypothesis1-explore
+#| tbl-cap: "Bayesian independent t-test for wanting (a parameter) between addiction and control groups"
+#| cache: false
+
+# bayesian independent t-test
+tbf_h1_exp <- BayesFactor::ttestBF(
+  x = data_params$a_baseline[data_params$group == "control"],
+  y = data_params$a_baseline[data_params$group == "addiction"],
+  paired = FALSE,
+  rscale = 1/3
+)
+
+# extract the bayes factor (bf10)
+bf10_h1_exp <- extractBF(tbf_h1_exp)$bf
+
+# draw mcmc samples from the posterior to characterise uncertainty
+posterior_samples_h1_exp <- bf_posterior(tbf_h1_exp, iterations = 10000)
+
+# isolate the standardised effect size (delta) column from the posterior matrix
+delta_samples_h1_exp <- posterior_samples_h1_exp[, "delta"]
+
+# 95% credible interval on the effect size
+credible_interval_h1_exp <- stats::quantile(posterior_samples_h1_exp[, "delta"], probs = c(0.025, 0.975))
+
+# compute summary statistics for inline reporting
+delta_mean_exp <- mean(delta_samples_h1_exp)
+delta_median_exp <- median(delta_samples_h1_exp)
+delta_sd_exp <- sd(delta_samples_h1_exp)
+delta_ci_exp <- quantile(delta_samples_h1_exp, probs = c(0.025, 0.975))
+```
+
+The ***BF10*** **of `r fmt_bf(bf10_h1_exp)`** indicates `r bf_evidence(bf10_h1_exp)` (alternative hypothesis: *wanting* differs between the addiction and control group). The *95% Credible Interval* of the condition difference ranges from `r sprintf("%.3f", credible_interval_h1_exp[1])` to `r sprintf("%.3f", credible_interval_h1_exp[2])`.
+
+*Delta (δ)* for the between-subject difference in wanting (acceptance bias parameter) between the control and addiction group is **`r sprintf("%.3f", delta_median_exp)`** with a 95% Credible Interval ranging from `r sprintf("%.3f", delta_ci_exp[1])` to `r sprintf("%.3f", delta_ci_exp[2])`.
+
+```{r}
+#| label: fig-h2-wanting-sensitivity-distribution
+
+# pre-compute group medians for the median indicator points
+medians <- data_params |>
+  group_by(group) |>
+  dplyr::summarise(median_val = median(a_baseline, na.rm = TRUE))
+
+# density plot of devaluation sensitivity, overlaid with interval bands and median points
+ggplot_h2_dens <- data_params |>
+  ggplot2::ggplot(aes(x = a_baseline, fill = group, colour = group)) +
+  ggplot2::geom_density(alpha = .7, outline.type = "lower", colour = NA) +
+  # add credible interval bands below the density curve
+  ggdist::stat_interval(
+    aes(y = -0.01),
+    position = position_dodge(width = 0.0175),
+    orientation = "horizontal",
+    linewidth = 3,
+    alpha = 0.3,
+    show.legend = FALSE
+  ) +
+  # median points using pre-calculated values
+  geom_point(
+    data = medians,
+    aes(x = median_val, y = -0.01, fill = group, colour = group),
+    size = 2,
+    shape = 19,
+    alpha = 1,
+    stroke = 1,
+    position = position_dodge(width = 0.0175, orientation = "y"),
+    inherit.aes = FALSE,
+    show.legend = FALSE
+  ) +
+  scale_fill_viridis_d(option = "magma", begin = 0.3, end = 0.7, name = NULL, labels = c("addiction" = "Addiction", "control" = "Control")) +
+  scale_colour_viridis_d(option = "magma", begin = 0.3, end = 0.7, name = NULL, labels = c("addiction" = "Addiction", "control" = "Control")) +
+  labs(x = "Wanting (α)", y = "Density", fill = "Condition") +
+  scale_x_continuous(limits = c(-6, 6)) +
+  theme_custom() +
+  scale_y_continuous(limits = c(-0.02, NA)) +
+  theme(legend.title = element_blank(),
+        legend.position = c(0.15, 0.925),
+        legend.background = element_blank(),
+        legend.key = element_blank())
+
+print(ggplot_h2_dens)
+
+saveRDS(ggplot_h2_dens, here::here("output", "rds", "gg_wanting_group_exp2.rds"))
+
+# save high-resolution figure
+ggplot2::ggsave(
+  filename = here::here("output", "figures", "experiment2", "fig-h2-wanting-distribution.png"),
+  plot = ggplot_h2_dens,
+  width = 8,
+  height = 6,
+  dpi = 600
+)
+```
+
+## Hypothesis 2
+
+*Hypothesis 2:* The devaluation sensitivity of *wanting* (acceptance bias parameter) is higher for the control than for the addiction group.
+
+I perform a Bayesian paired samples t-test on the wanting-liking difference, testing for differences between the TikTok and Netflix condition within subjects.
+
+```{r}
+#| label: hypothesis2
+#| tbl-cap: "Bayesian independent t-test for devaluation sensitivity between control and addiction groups"
+
+# bayesian independent-samples t-test: between-group comparison of devaluation sensitivity
+tbf_h2 <- BayesFactor::ttestBF(
+  data_params$devaluation_sens[data_params$group == "control"],
+  data_params$devaluation_sens[data_params$group == "addiction"],
+  paired = FALSE,
+  rscale = 1/3
+)
+
+# extract the bayes factor (bf10)
+bf10_h2 <- extractBF(tbf_h2)$bf
+
+# draw posterior samples
+posterior_samples_h2 <- bf_posterior(tbf_h2, iterations = 10000)
+
+# extract delta standaridsed effect size
+delta_samples_h2 <- posterior_samples_h2[, "delta"]
+
+# extract standardised effect size (delta) and compute credible interval
+credible_interval_h2 <- quantile(posterior_samples_h2[, "delta"], probs = c(0.025, 0.975))
+
+# compute summary statistics for inline reporting
+delta_mean   <- round(mean(delta_samples_h2), 3)
+delta_median <- round(median(delta_samples_h2), 3)
+delta_sd     <- round(sd(delta_samples_h2), 3)
+delta_ci     <- round(quantile(delta_samples_h2, probs = c(0.025, 0.975)), 3)
+```
+
+The ***BF10*** **of `r fmt_bf(bf10_h2)`** indicates `r bf_evidence(bf10_h2)` (alternative hypothesis: devaluation sensitivity differs between the control and addiction groups). The *95% Credible Interval* of the group difference ranges from `r sprintf("%.3f", credible_interval_h2[1])` to `r sprintf("%.3f", credible_interval_h2[2])`.
+
+*Delta (δ)* for the between-subject difference in devaluation sensitivity between the control and addiction groups is **`r sprintf("%.3f", delta_median)`** with a 95% Credible Interval ranging from `r sprintf("%.3f", delta_ci[1])` to `r sprintf("%.3f", delta_ci[2])`.
+
+@fig-h2-prior-posterior below illustrates the prior and posterior density for Hypothesis 2.
+
+```{r}
+#| label: fig-h2-prior-posterior
+#| fig-cap: "Prior and posterior density for Hypothesis 2."
+#| fig-width: 8
+#| fig-height: 6
+
+# generate the theoretical cauchy prior density (rscale = 1/3) for comparison with the posterior
+delta_range <- seq(-3, 3, length.out = 1000)
+prior_density <- dcauchy(delta_range, location = 0, scale = 1/3)
+
+plot_data <- data.frame(
+  delta = delta_range,
+  prior = prior_density
+)
+
+# overlay empirical posterior density (from mcmc samples) against the theoretical prior
+ggplot_h2 <- ggplot() +
+  # posterior density estimated from mcmc samples
+  geom_density(data = data.frame(delta = delta_samples_h2),
+               aes(x = delta_samples_h2, fill = "Posterior"),
+               alpha = 0.6,
+               colour = NA) +
+  # theoretical prior as a dashed line
+  geom_line(data = plot_data,
+            aes(x = delta, y = prior, color = "Prior"),
+            linewidth = 1, linetype = "twodash") +
+  scale_fill_viridis_d(option = "magma", begin = 0.3, end = 0.7, name = NULL) +
+  scale_colour_viridis_d(option = "magma", begin = 0.9, end = 0.8, name = NULL, direction = -1) +
+  labs(x = "Effect size (δ)",
+       y = "Density",
+       title = "") +
+  scale_x_continuous(limits = c(-1,1)) +
+  scale_y_continuous(limits = c(0,6)) +
+  theme_custom() +
+  theme(legend.title = element_blank(),
+        legend.position = c(0.9, 0.9),
+        legend.background = element_blank(),
+        legend.key = element_blank())
+
+print(ggplot_h2)
+
+# save high-resolution figure
+ggsave(
+  filename = here::here("output", "figures", "experiment2", "analyses", "fig-h2-prior-posterior.png"),
+  plot = ggplot_h2,
+  width = 8,
+  height = 6,
+  dpi = 600
+)
+```
+
+```{r}
+#| label: fig-h2-distribution
+#| fig-cap: "Distribution of devaluation sensitivity estimates for the control and addiction group"
+#| fig-width: 8
+#| fig-height: 6
+
+# pre-compute group medians for the median indicator points
+medians <- data_params |>
+  group_by(group) |>
+  dplyr::summarise(median_val = median(devaluation_sens, na.rm = TRUE))
+
+# density plot of devaluation sensitivity, overlaid with interval bands and median points
+ggplot_h2_dens <- data_params |>
+  ggplot2::ggplot(aes(x = devaluation_sens, fill = group, colour = group)) +
+  ggplot2::geom_density(alpha = .7, outline.type = "lower", colour = NA) +
+  # add credible interval bands below the density curve
+  ggdist::stat_interval(
+    aes(y = -0.01),
+    position = position_dodge(width = 0.0175),
+    orientation = "horizontal",
+    linewidth = 3,
+    alpha = 0.3,
+    show.legend = FALSE
+  ) +
+  # median points using pre-calculated values
+  geom_point(
+    data = medians,
+    aes(x = median_val, y = -0.01, fill = group, colour = group),
+    size = 2,
+    shape = 19,
+    alpha = 1,
+    stroke = 1,
+    position = position_dodge(width = 0.0175, orientation = "y"),
+    inherit.aes = FALSE,
+    show.legend = FALSE
+  ) +
+  scale_fill_viridis_d(option = "magma", begin = 0.3, end = 0.7, name = NULL, labels = c("addiction" = "Addiction", "control" = "Control")) +
+  scale_colour_viridis_d(option = "magma", begin = 0.3, end = 0.7, name = NULL, labels = c("addiction" = "Addiction", "control" = "Control")) +
+  labs(x = "Devaluation sensitivity", y = "Density", fill = "Condition") +
+  scale_x_continuous(limits = c(-6, 6)) +
+  theme_custom() +
+  scale_y_continuous(limits = c(-0.02, NA)) +
+  theme(legend.title = element_blank(),
+        legend.position = c(0.15, 0.925),
+        legend.background = element_blank(),
+        legend.key = element_blank())
+
+print(ggplot_h2_dens)
+
+saveRDS(ggplot_h2_dens, here::here("output", "rds", "gg_devaluation_sensitivity_exp2.rds"))
+
+# save high-resolution figure
+ggplot2::ggsave(
+  filename = here::here("output", "figures", "experiment2", "fig-h2-devaluation-sensitivity-distribution.png"),
+  plot = ggplot_h2_dens,
+  width = 8,
+  height = 6,
+  dpi = 800
+)
+```
+
+The devaluation sensitivity distributions for each group showed median values of `r medians$median_val[1] |> round(3)` (Addiction group) and `r medians$median_val[2] |> round(3)` (Control group). It appears the median devaluation sensitivity is higher in the addiction compared to the control group although this difference appears not be statistically meaningful.
+
+```{r}
+data_params |>
+  dplyr::group_by(group) |>
+  dplyr::summarise(mean = mean(devaluation_sens), median = median(devaluation_sens)) |>
+  knitr::kable(digits = 3)
+```
+
+To examine this, we perform a follow-up one-sided t-test directly assessing the hypothesised direction of the effect, with increased devaluation sensitivity in the addiction compared to the no-addiction group.
+
+```{r}
+#| label: hypothesis2-followup
+#| tbl-cap: "Bayesian independent t-test for devaluation sensitivity between control and addiction groups"
+
+# one-sided bayesian t-test
+tbf_h2_one <- BayesFactor::ttestBF(
+  data_params$devaluation_sens[data_params$group == "control"],
+  data_params$devaluation_sens[data_params$group == "addiction"],
+  paired = FALSE,
+  rscale = 1/3,
+  nullInterval = c(0, Inf) # one-sided test: only positive effect sizes are considered
+)
+
+# extract bayes factor for the one-sided alternative (index 1)
+bf10_h2_one <- extractBF(tbf_h2_one)$bf
+
+# draw posterior samples restricted to the one-sided hypothesis
+posterior_samples_h2_one <- bf_posterior(tbf_h2_one, iterations = 10000, index = 1)
+
+# extract and summarise the standardised effect size
+delta_samples_h2_one <- posterior_samples_h2_one[, "delta"]
+
+# extract credible interval
+credible_interval_h2_one <- quantile(posterior_samples_h2_one[, "delta"], probs = c(0.025, 0.975))
+
+# compute summary statistics for inline reporting
+delta_mean_one   <- round(mean(delta_samples_h2_one), 3)
+delta_median_one <- round(median(delta_samples_h2_one), 3)
+delta_sd_one     <- round(sd(delta_samples_h2_one), 3)
+delta_ci_one     <- round(quantile(delta_samples_h2_one, probs = c(0.025, 0.975)), 3)
+```
+
+The ***BF10*** **of `r fmt_bf(bf10_h2_one[1])`** indicates `r bf_evidence(bf10_h2_one[1])` (one-sided alternative hypothesis in the preregistered direction: devaluation sensitivity is lower in the addiction than in the control group). The median standardised effect size is **`r sprintf("%.3f", delta_median_one)`**. The *95% Credible Interval* of the effect size under the one-sided hypothesis ranges from `r sprintf("%.3f", credible_interval_h2_one[1])` to `r sprintf("%.3f", credible_interval_h2_one[2])`.
+
+### Hypothesis 2: Control Variables
+
+Below, I estimate the group difference in devaluation sensitivity after adjusting for *age* and *gender*, using the same approach as for Neurocognitive Signatures 1 and 2.
+
+```{r}
+#| label: h2-control-demo
+#| cache: false
+#| warning: false
+#| message: false
+#| output: false
+
+# addiction as reference level
+d_ds2 <- data_params |>
+  dplyr::select(group, age, gender, devaluation_sens) |>
+  dplyr::mutate(
+    group  = factor(group, levels = c("addiction", "control")),
+    gender = factor(gender),
+    age_z  = as.numeric(scale(age)),
+    ds_z   = as.numeric(scale(devaluation_sens))
+  ) |>
+  as.data.frame()
+
+# Bayesian regression with age and gender as covariates
+model_ds2_demographic <- brms::brm(
+  ds_z ~ group + age_z + gender,
+  data = d_ds2,
+  family = gaussian(),
+  prior = prior(normal(0, 5), class = "b"),
+  chains = 4,
+  iter = 10000,
+  warmup = 500,
+  cores = 4,
+  seed = 777,
+  control = list(max_treedepth = 15, adapt_delta = 0.95)
+)
+
+# standardised coefficients (model fitted on standardised variables, so no refit is needed)
+set.seed(777)
+pars_ds2 <- parameters::model_parameters(
+  model_ds2_demographic, ci = 0.95, centrality = "median"
+)
+
+# Bayes factors: full model vs model omitting each term
+set.seed(777)
+bf_top_ds2 <- BayesFactor::generalTestBF(
+  ds_z ~ group + age_z + gender,
+  data = d_ds2,
+  whichModels = "top",
+  rscaleFixed = (1/3) / sqrt(2),
+  rscaleCont  = 1/3,
+  progress = FALSE
+)
+bf_top_ds2 <- bf_recompute(bf_top_ds2, iterations = 500000)
+```
+
+```{r}
+#| label: h2-control-demo-print
+
+print(pars_ds2, digits = 3, ci_digits = 3)
+bf_top_ds2
+sprintf("%.3f", 1 / BayesFactor::extractBF(bf_top_ds2)$bf)   # BF10 in the order shown in bf_top_ds2
+```
+
+After adjusting for *age* and *gender*, the group difference in devaluation sensitivity (control − addiction) was `r fmt_beta(pars_ds2, "groupcontrol")`, BF10 = `r fmt_bf(bf10_omit(bf_top_ds2, "group"))` (`r bf_evidence(bf10_omit(bf_top_ds2, "group"))`). For *age*, `r fmt_beta(pars_ds2, "age_z")`, BF10 = `r fmt_bf(bf10_omit(bf_top_ds2, "age_z"))`; for *gender* (male vs female), `r fmt_beta(pars_ds2, "gendermale")`, with BF10 = `r fmt_bf(bf10_omit(bf_top_ds2, "gender"))` for gender as a whole.
+
+## Hypothesis 3
+
+*Hypothesis 3:* The devaluation sensitivity (α_baseline - α_devalued) is related to self-reported addiction severity (Bergen Social Media Addiction Scale).
+
+As preregistered, I test this with a Bayesian multiple regression of devaluation sensitivity on self-reported addiction (BSMAS), controlling for *age* and *gender*. Below, I also report the Bayesian correlation from the original submission.
+
+```{r}
+#| label: h3-regression-preregistered
+#| cache: false
+#| warning: false
+#| message: false
+#| output: false
+
+# preregistered H3: devaluation sensitivity ~ BSMAS, controlling for age and gender
+d_h3 <- data_params |>
+  dplyr::select(devaluation_sens, bsmas_sum, age, gender) |>
+  dplyr::mutate(
+    gender  = factor(gender),
+    ds_z    = as.numeric(scale(devaluation_sens)),
+    bsmas_z = as.numeric(scale(bsmas_sum)),
+    age_z   = as.numeric(scale(age))
+  ) |>
+  as.data.frame()
+
+model_h3_reg <- brms::brm(
+  ds_z ~ bsmas_z + age_z + gender,
+  data = d_h3,
+  family = gaussian(),
+  prior = prior(normal(0, 5), class = "b"),
+  chains = 4, iter = 10000, warmup = 500, cores = 4, seed = 777,
+  control = list(max_treedepth = 15, adapt_delta = 0.95)
+)
+
+# standardised coefficients (posterior median)
+set.seed(777)
+pars_h3 <- parameters::model_parameters(
+  model_h3_reg, ci = 0.95, centrality = "median"
+)
+# Bayes factors: full model vs model omitting each term
+set.seed(777)
+bf_top_h3 <- BayesFactor::generalTestBF(
+  ds_z ~ bsmas_z + age_z + gender,
+  data = d_h3,
+  whichModels = "top",
+  rscaleFixed = (1/3) / sqrt(2),
+  rscaleCont  = 1/3,
+  progress = FALSE
+)
+bf_top_h3 <- bf_recompute(bf_top_h3, iterations = 500000)
+```
+
+```{r}
+#| label: h3-regression-print
+
+print(pars_h3, digits = 3, ci_digits = 3)
+bf_top_h3
+sprintf("%.3f", 1 / BayesFactor::extractBF(bf_top_h3)$bf)   # BF10 in the order shown in bf_top_h3
+```
+
+The standardised effect of self-reported addiction (BSMAS) on devaluation sensitivity, controlling for *age* and *gender*, was `r fmt_beta(pars_h3, "bsmas_z")`, BF10 = `r fmt_bf(bf10_omit(bf_top_h3, "bsmas_z"))` (`r bf_evidence(bf10_omit(bf_top_h3, "bsmas_z"))`). For *age*, `r fmt_beta(pars_h3, "age_z")`, BF10 = `r fmt_bf(bf10_omit(bf_top_h3, "age_z"))`; for *gender* (male vs female), `r fmt_beta(pars_h3, "gendermale")`, with BF10 = `r fmt_bf(bf10_omit(bf_top_h3, "gender"))` for gender as a whole.
+
+```{r}
+#| label: hypothesis3
+#| tbl-cap: "Bayesian correlation between devaluation sensitivity and self-reported social media addiction"
+
+tbf_h3 <- BayesFactor::correlationBF(
+  data_params$devaluation_sens,
+  data_params$bsmas_sum,
+  rscale = 1/3
+)
+
+# extract bayesfactor
+bf10_h3 <- extractBF(tbf_h3)$bf
+
+# draw posterior samples
+posterior_samples_h3 <- bf_posterior(tbf_h3, iterations = 10000)
+
+# extract rho correlation estimate
+rho_samples_h3 <- posterior_samples_h3[, "rho"]
+
+# extract credible interval
+credible_interval_h3 <- quantile(posterior_samples_h3[, "rho"], probs = c(0.025, 0.975))
+
+# compute posterior statistics from samples
+rho_mean <- round(mean(rho_samples_h3),3)
+rho_median <- round(median(rho_samples_h3),3)
+rho_sd <- round(sd(rho_samples_h3),3)
+rho_ci <- round(quantile(rho_samples_h3, probs = c(0.025, 0.975)),3)
+```
+
+The ***BF10*** **of `r fmt_bf(bf10_h3)`** indicates `r bf_evidence(bf10_h3)` that the devaluation sensitivity to TikTok rewards does not relate to the corresponding self-reported addiction score.
+
+The median correlation estimate is **`r sprintf("%.3f", rho_median)`**. The *95% Credible Interval* of this correlation ranges from `r sprintf("%.3f", credible_interval_h3[1])` to `r sprintf("%.3f", credible_interval_h3[2])`.
+
+```{r}
+#| label: fig-h3-prior-posterior
+#| fig-cap: "Prior and posterior density for Hypothesis 3 (standardised coefficient of self-reported addiction, controlling for age and gender)."
+#| fig-width: 8
+#| fig-height: 6
+
+# preregistered H3: posterior of the standardised BSMAS coefficient from the Bayes factor model
+# (same model, priors and data as bf_top_h3: ds_z ~ bsmas_z + age_z + gender)
+bf_full_h3 <- BayesFactor::lmBF(
+  ds_z ~ bsmas_z + age_z + gender,
+  data = d_h3,
+  rscaleFixed = (1/3) / sqrt(2),
+  rscaleCont  = 1/3,
+  progress = FALSE
+)
+posterior_samples_h3_reg <- bf_posterior(bf_full_h3, iterations = 10000)
+idx_bsmas <- grep("^bsmas_z", colnames(posterior_samples_h3_reg))
+stopifnot(length(idx_bsmas) == 1)
+beta_samples_h3 <- as.numeric(posterior_samples_h3_reg[, idx_bsmas])
+
+# Cauchy prior (scale 1/3) on the standardised coefficient
+delta_range <- seq(-1, 1, length.out = 1000)
+prior_density <- dcauchy(delta_range, location = 0, scale = 1/3)
+
+plot_data <- data.frame(
+  delta = delta_range,
+  prior = prior_density
+)
+
+ggplot_h3 <- ggplot() +
+  # Posterior
+  geom_density(data = data.frame(beta = beta_samples_h3),
+               aes(x = beta, fill = "Posterior"),
+               alpha = 0.6,
+               colour = NA) +
+  # Prior
+  geom_line(data = plot_data,
+            aes(x = delta, y = prior, color = "Prior"),
+            linewidth = 1, linetype = "dashed") +
+  scale_fill_viridis_d(option = "magma", begin = 0.3, end = 0.7, name = NULL) +
+  scale_colour_viridis_d(option = "magma", begin = 0.9, end = 0.8, name = NULL, direction = -1) +
+  labs(x = "Standardised coefficient (β)",
+       y = "Density",
+       title = "") +
+  scale_x_continuous(limits = c(-1,1)) +
+  theme_custom() +
+  theme(legend.title = element_blank(),
+        legend.position = c(0.9, .85),
+        legend.background = element_blank(),
+        legend.key = element_blank())
+
+print(ggplot_h3)
+
+ggsave(
+  filename = here::here("output", "figures", "experiment2", "analyses", "fig-h3-prior-posterior.png"),
+  plot = ggplot_h3,
+  width = 8,
+  height = 6,
+  dpi = 600
+)
+
+# save arranged posterior density plots
+ggpubr::ggarrange(
+  ggplot_h1 + labs (title = "Hypothesis 1"),
+  ggplot_h2 + labs (title = "Hypothesis 2"),
+  ggplot_h3 + labs (title = "Hypothesis 3"),
+  ncol = 3, nrow = 1,
+  labels = c("A", "B", "C"),
+  common.legend = TRUE,
+  legend = "bottom"
+) |> ggsave(
+  filename = here::here("output", "figures", "experiment2", "analyses", "fig-prior-posterior-arranged.png"),
+  width = 18,
+  height = 6,
+  dpi = 600,
+  bg = "white"
+)
+```
+
+@fig-h3-scatter illustrates the distribution of devaluation sensitivity scores for the control and addiction groups across the range of social media addiction scores on the Bergen Social Media Addiction Scale.
+
+```{r}
+#| label: fig-h3-scatter
+#| fig-cap: "Correlation between devaluation sensitivity and social media addiction scores"
+#| fig-width: 8
+#| fig-height: 6
+
+# Calculate medians for each group
+medians <- data_params |>
+  group_by(group) |>
+  dplyr::summarise(median_val = median(devaluation_sens, na.rm = TRUE))
+
+ggplot_h3_scatt <- data_params |>
+  ggplot(aes(y = bsmas_sum, x = devaluation_sens)) +
+
+  # scatterplot with jitter for visibility
+  geom_jitter(aes(fill = group, colour = group),
+    width = 0.45,
+    alpha = 0.85,
+    height = 0.15,
+    size = 2.8,
+    shape = 19,
+    stroke = 0.8
+  ) +
+
+  # regression line - one per group
+  geom_smooth(aes(group = group, color = group, fill = group),
+    method = "lm", se = TRUE, show.legend = FALSE,
+    linewidth = 1.2, alpha = 0.25,
+    linetype = "solid"
+  ) +
+  # add regression equation - one per group
+  ggpmisc::stat_poly_eq(
+    aes(group = group, color = group,
+        label = paste(..eq.label.., ..rr.label.., sep = "~~~")),
+    formula = y ~ x,
+    label.x = "right",
+    label.y = c(0.95, 0.85),
+    rr.digits = 3,
+    coef.digits = 3,
+    parse = TRUE,
+    size = 5
+  ) +
+
+  # Enhanced color scales with transparency
+      scale_fill_viridis_d(
+    option = "magma",
+    begin = 0.3,
+    end = 0.7,
+    name = NULL,
+    alpha = 0.4,
+    guide = "none", labels = c("addiction" = "Addiction", "control" = "Control")) +
+  scale_colour_viridis_d(
+    option = "magma",
+    begin = 0.3,
+    end = 0.7,
+    name = NULL,
+    guide = guide_legend(
+      override.aes = list(
+        size = 3.5,
+        alpha = 1,
+        stroke = 1.2
+      )
+    ), labels = c("addiction" = "Addiction", "control" = "Control")) +
+
+  # Professional labels with units/hints if applicable
+  labs(
+    x = "Devaluation sensitivity",
+    y = "Self-reported addiction"
+  ) +
+
+  # Improved axis scaling and breaks
+  scale_x_continuous(
+    breaks = seq(-6, 8, 2),
+    limits = c(-6.5, 8.5),
+    expand = expansion(mult = c(0.02, 0.02))
+  ) +
+  scale_y_continuous(
+    breaks = seq(5, 30, 5),
+    limits = c(4, 31),
+    expand = expansion(mult = c(0.02, 0.02))
+  ) +
+
+  # Custom theme enhancements
+  theme_custom() +
+  theme(
+    legend.position = c(0.15, 0.925),
+    legend.background = element_blank(),
+    legend.key = element_blank(),
+  )
+
+print(ggplot_h3_scatt)
+
+saveRDS(ggplot_h3_scatt, here::here("output", "rds", "gg_dsbsmas_exp2.rds"))
+
+ggplot2::ggsave(
+  filename = here::here("output", "figures", "experiment2", "fig-h3-devaluation-sma-scatter.png"),
+  plot = ggplot_h3_scatt,
+  width = 8,
+  height = 6,
+  dpi = 600
+)
+
+# combined presentation of hypothesis plots
+ggpubr::ggarrange(
+  ggplot_h1_dens + labs(title = "Hypothesis 1") + theme(legend.position = "bottom"),
+  ggplot_h2_dens + labs(title = "Hypothesis 2") + theme(legend.position = "bottom"),
+  ggplot_h3_scatt + labs(title = "Hypothesis 3", x = "Addiction") + theme(
+    legend.position = "bottom",
+    legend.text = element_blank(),
+    legend.title = element_blank()
+  ) + guides(
+    color = guide_legend(override.aes = list(alpha = 0, size = 0)),
+    fill = guide_legend(override.aes = list(alpha = 0, size = 0))
+  ),
+  ncol = 3, nrow = 1,
+  labels = c("A", "B", "C"),
+  common.legend = FALSE
+) |> ggsave(
+  filename = here::here("output", "figures", "experiment2", "analyses", "fig-hypotheses-combined.png"),
+  width = 18,
+  height = 6,
+  dpi = 800,
+  bg = "white"
+)
+```
+
+Likewise, we can examine the correlation between the wanting-liking dissociation for TikTok rewards observed at baseline.
+
+```{r}
+tbf_wl <- BayesFactor::correlationBF(
+  data_params$wl_baseline,
+  data_params$bsmas_sum,
+  rscale = 1/3
+)
+
+# extract bayesfactor
+bf10_wl <- extractBF(tbf_wl)$bf
+
+# draw posterior samples
+posterior_samples_wl <- bf_posterior(tbf_wl, iterations = 10000)
+
+# extract rho correlation estimate
+rho_samples_wl <- posterior_samples_wl[, "rho"]
+
+# extract credible interval
+credible_interval_wl <- quantile(posterior_samples_wl[, "rho"], probs = c(0.025, 0.975))
+
+# compute posterior statistics from samples
+rho_mean <- round(mean(rho_samples_wl),3)
+rho_median <- round(median(rho_samples_wl),3)
+rho_sd <- round(sd(rho_samples_wl),3)
+rho_ci <- round(quantile(rho_samples_wl, probs = c(0.025, 0.975)),3)
+```
+
+The ***BF10*** **of `r fmt_bf(bf10_wl)`** for the correlation between the wanting-liking dissociation at baseline and self-reported addiction (BSMAS) indicates `r bf_evidence(bf10_wl)`. The median correlation is ρ = **`r sprintf("%.3f", median(rho_samples_wl))`**, and the *95% Credible Interval* ranges from `r sprintf("%.3f", credible_interval_wl[1])` to `r sprintf("%.3f", credible_interval_wl[2])`.
+
+### Wanting and self-reported addiction
+
+```{r}
+#| label: explore-wanting-bsmas
+#| cache: false
+
+# Wanting TikTok: Bayesian correlation
+tbf_corr_want <- BayesFactor::correlationBF(
+  data_params$a_baseline,
+  data_params$bsmas_sum,
+  rscale = 1/3
+)
+
+# extract the Bayes factor value
+bf_want <- exp(tbf_corr_want@bayesFactor$bf)
+
+# extract the posterior samples
+posterior_samples <- bf_posterior(tbf_corr_want, iterations = 10000)
+
+# calculate the mean of the posterior distribution for rho correlation estimate
+estimated_correlation <- mean(posterior_samples[, "rho"])
+estimated_correlation_med <- median(posterior_samples[, "rho"])
+
+# get 95% credible interval
+credible_interval <- quantile(posterior_samples[, "rho"], probs = c(0.025, 0.975))
+```
+
+The Bayes Factor is ***BF10*** **of `r sprintf("%.3f", bf_want)`**. The 95% Credible Interval of the correlation between the wanting parameter and self-reported addiction scores for TikTok ranges from `r sprintf("%.3f", credible_interval[1])` to `r sprintf("%.3f", credible_interval[2])`. The median correlation estimate is `r sprintf("%.3f", estimated_correlation_med)`.
+
+```{r}
+#| label: fig-bsmas-want
+#| fig-cap: "Association between Bergen Social Media Addiction Scale and Wanting"
+#| fig-align: center
+#| out-width: "95%"
+
+# Calculate medians for each group
+medians <- data_params |>
+  group_by(group) |>
+  dplyr::summarise(median_val = median(a_baseline, na.rm = TRUE))
+
+ggplot_exp_scatt <- data_params |>
+  ggplot(aes(y = bsmas_sum, x = a_baseline)) +
+
+  # scatterplot with jitter for visibility
+  geom_jitter(aes(fill = group, colour = group),
+    width = 0.45,
+    alpha = 0.85,
+    height = 0.15,
+    size = 2.8,
+    shape = 19,
+    stroke = 0.8
+  ) +
+
+  # regression line - one per group
+  geom_smooth(aes(group = group, color = group, fill = group),
+    method = "lm", se = TRUE, show.legend = FALSE,
+    linewidth = 1.2, alpha = 0.25,
+    linetype = "solid"
+  ) +
+  # add regression equation - one per group
+  ggpmisc::stat_poly_eq(
+    aes(group = group, color = group,
+        label = paste(..eq.label.., ..rr.label.., sep = "~~~")),
+    formula = y ~ x,
+    label.x = "right",
+    label.y = c(0.95, 0.85),
+    rr.digits = 3,
+    coef.digits = 3,
+    parse = TRUE,
+    size = 5
+  ) +
+
+  # Enhanced color scales with transparency
+      scale_fill_viridis_d(
+    option = "magma",
+    begin = 0.3,
+    end = 0.7,
+    name = NULL,
+    alpha = 0.4,
+    guide = "none", labels = c("addiction" = "Addiction", "control" = "Control")) +
+  scale_colour_viridis_d(
+    option = "magma",
+    begin = 0.3,
+    end = 0.7,
+    name = NULL,
+    guide = guide_legend(
+      override.aes = list(
+        size = 3.5,
+        alpha = 1,
+        stroke = 1.2
+      )
+    ), labels = c("addiction" = "Addiction", "control" = "Control")) +
+
+  # Professional labels with units/hints if applicable
+  labs(
+    x = "Wanting",
+    y = "Self-reported addiction"
+  ) +
+
+  # Improved axis scaling and breaks
+  scale_x_continuous(
+    breaks = seq(-6, 8, 2),
+    limits = c(-6.5, 8.5),
+    expand = expansion(mult = c(0.02, 0.02))
+  ) +
+  scale_y_continuous(
+    breaks = seq(5, 30, 5),
+    limits = c(4, 31),
+    expand = expansion(mult = c(0.02, 0.02))
+  ) +
+
+  # Custom theme enhancements
+  theme_custom() +
+  theme(
+    legend.position = c(0.15, 0.925),
+    legend.background = element_blank(),
+    legend.key = element_blank(),
+  )
+
+print(ggplot_exp_scatt)
+
+saveRDS(ggplot_exp_scatt, here::here("output", "rds", "gg_wantingbsmas_exp2.rds"))
+```
+
+## Acceptance rate ceiling effect
+
+To examine whether the observed null findings could be the consequence of a ceiling effect for acceptance behaviour on the effort expenditure task, we repeat the confirmatory analyses on the subset of participants who did not accept 100% of offers.
+
+```{r}
+#| label: sensitivity-all-accepted
+#| cache: false
+
+params <- data_params
+stopifnot(!anyNA(params$subj_id))
+
+# per participant and condition accepted all offers
+accept_all <- data$game |>
+  dplyr::filter(
+    phase == "game",
+    task_condition %in% c("baseline", "devalued"),
+    subj_id %in% params$subj_id
+  ) |>
+  dplyr::group_by(subj_id, task_condition) |>
+  dplyr::summarise(all_accepted = sum(choice == 1, na.rm = TRUE) == 32, .groups = "drop")
+
+stopifnot(nrow(accept_all) == 2 * nrow(params))  # every participant, both conditions
+
+# exclude participants who accepted every offer in at least one condition
+per_subj <- accept_all |>
+  dplyr::group_by(subj_id) |>
+  dplyr::summarise(exclude = any(all_accepted), both = all(all_accepted))
+
+ids_all_accepted <- per_subj$subj_id[per_subj$exclude]
+data_sens <- dplyr::filter(params, !subj_id %in% ids_all_accepted)
+
+# counts for reporting
+n_baseline  <- sum(accept_all$all_accepted & accept_all$task_condition == "baseline")
+n_devalued  <- sum(accept_all$all_accepted & accept_all$task_condition == "devalued")
+n_both      <- sum(per_subj$both)
+n_addiction <- sum(params$group[params$subj_id %in% ids_all_accepted] == "addiction")
+n_control   <- sum(params$group[params$subj_id %in% ids_all_accepted] == "control")
+
+# Bayes factor, posterior median and 95% CI (same settings as the main analyses)
+bf_summary <- function(bf, param) {
+  post <- bf_posterior(bf, iterations = 10000)[, param]
+  c(bf10 = exp(bf@bayesFactor$bf), est = median(post),
+    lo = unname(quantile(post, 0.025)), hi = unname(quantile(post, 0.975)))
+}
+
+# t-tests and correlations for a given sample (same calls as the main analyses)
+run_tests <- function(d) {
+  ctrl <- d$group == "control"
+  addi <- d$group == "addiction"
+  rbind(
+    h1         = bf_summary(BayesFactor::ttestBF(d$a_baseline, d$a_devalued, paired = TRUE, rscale = 1/3), "delta"),
+    h2         = bf_summary(BayesFactor::ttestBF(d$devaluation_sens[ctrl], d$devaluation_sens[addi], paired = FALSE, rscale = 1/3), "delta"),
+    want_group = bf_summary(BayesFactor::ttestBF(d$a_baseline[ctrl], d$a_baseline[addi], paired = FALSE, rscale = 1/3), "delta"),
+    wl_group   = bf_summary(BayesFactor::ttestBF(d$wl_baseline[ctrl], d$wl_baseline[addi], paired = FALSE, rscale = 1/3), "delta"),
+    want_bsmas = bf_summary(BayesFactor::correlationBF(d$a_baseline, d$bsmas_sum, rscale = 1/3), "rho"),
+    wl_bsmas   = bf_summary(BayesFactor::correlationBF(d$wl_baseline, d$bsmas_sum, rscale = 1/3), "rho")
+  )
+}
+
+# full sample (reproduces the main results) and reduced sample
+res_full <- run_tests(params)
+res_sens <- run_tests(data_sens)
+```
+
+In total, `r length(ids_all_accepted)` of `r nrow(params)` participants (`r sprintf("%.3f", 100 * length(ids_all_accepted) / nrow(params))`%) accepted every offer in at least one condition (baseline: `r n_baseline`; devalued: `r n_devalued`; both: `r n_both`; addiction group: `r n_addiction`; control group: `r n_control`), leaving `r nrow(data_sens)` participants.
+
+```{r}
+#| label: sensitivity-all-accepted-h3
+#| cache: false
+#| warning: false
+#| message: false
+#| output: false
+
+# Hypothesis 3 (preregistered regression): devaluation sensitivity ~ BSMAS, controlling for age and gender
+d_h3_sens <- data_sens |>
+  dplyr::select(devaluation_sens, bsmas_sum, age, gender) |>
+  dplyr::mutate(
+    gender  = factor(gender),
+    ds_z    = as.numeric(scale(devaluation_sens)),
+    bsmas_z = as.numeric(scale(bsmas_sum)),
+    age_z   = as.numeric(scale(age))
+  ) |>
+  as.data.frame()
+
+model_h3_sens <- brms::brm(
+  ds_z ~ bsmas_z + age_z + gender,
+  data = d_h3_sens,
+  family = gaussian(),
+  prior = brms::prior(normal(0, 5), class = "b"),
+  chains = 4, iter = 10000, warmup = 500, cores = 4, seed = 777,
+  control = list(max_treedepth = 15, adapt_delta = 0.95),
+  refresh = 0, silent = 2
+)
+
+set.seed(777)
+pars_h3_sens <- parameters::model_parameters(model_h3_sens, ci = 0.95, centrality = "median")
+
+set.seed(777)
+bf_top_h3_sens <- BayesFactor::generalTestBF(
+  ds_z ~ bsmas_z + age_z + gender,
+  data = d_h3_sens,
+  whichModels = "top",
+  rscaleFixed = (1/3) / sqrt(2),
+  rscaleCont  = 1/3,
+  progress = FALSE
+)
+bf_top_h3_sens <- bf_recompute(bf_top_h3_sens, iterations = 500000)
+
+# BSMAS coefficient and BF10; full-sample values from the main Hypothesis 3 analysis above
+h3_row <- function(pars, bf_top) {
+  row <- pars[grepl("bsmas_z$", pars$Parameter), ]
+  c(bf10 = bf10_omit(bf_top, "bsmas_z"), est = row$Median, lo = row$CI_low, hi = row$CI_high)
+}
+h3_full <- h3_row(pars_h3, bf_top_h3)
+h3_sens <- h3_row(pars_h3_sens, bf_top_h3_sens)
+```
+
+```{r}
+#| label: sensitivity-all-accepted-table
+
+# hypotheses first, H3 regression after H2
+res_full_all <- rbind(res_full[c("h1", "h2"), ], h3_reg = h3_full, res_full[-(1:2), ])
+res_sens_all <- rbind(res_sens[c("h1", "h2"), ], h3_reg = h3_sens, res_sens[-(1:2), ])
+
+# estimate with 95% credible interval
+fmt_est <- function(res, symbol) {
+  sprintf("%s = %.3f [%.3f, %.3f]", symbol, res[, "est"], res[, "lo"], res[, "hi"])
+}
+symbols <- c("δ", "δ", "β", "δ", "δ", "ρ", "ρ")
+
+tibble::tibble(
+  analysis = c(
+    "H1: Wanting, baseline vs devalued",
+    "H2: Devaluation sensitivity, control vs addiction",
+    "H3: Devaluation sensitivity and BSMAS (regression)",
+    "Wanting, control vs addiction",
+    "Wanting-liking dissociation, control vs addiction",
+    "Wanting and BSMAS",
+    "Wanting-liking dissociation and BSMAS"
+  ),
+  bf_full  = vapply(res_full_all[, "bf10"], fmt_bf, character(1)),
+  est_full = fmt_est(res_full_all, symbols),
+  bf_sens  = vapply(res_sens_all[, "bf10"], fmt_bf, character(1)),
+  est_sens = fmt_est(res_sens_all, symbols)
+) |>
+  gt() |>
+  tab_header(
+    title = md("**Table S5**"),
+    subtitle = "Experiment 2: main analyses with and without participants who accepted every offer"
+  ) |>
+  tab_spanner(
+    label = sprintf("Full sample (n = %d)", nrow(params)),
+    columns = c(bf_full, est_full)
+  ) |>
+  tab_spanner(
+    label = sprintf("Excluding participants who accepted every offer (n = %d)", nrow(data_sens)),
+    columns = c(bf_sens, est_sens)
+  ) |>
+  cols_label(
+    analysis = "Analysis",
+    bf_full = gt::html("BF<sub>10</sub>"), est_full = "Estimate [95% CI]",
+    bf_sens = gt::html("BF<sub>10</sub>"), est_sens = "Estimate [95% CI]"
+  ) |>
+  tab_source_note(
+    "δ: posterior median standardised effect size; β: posterior median standardised regression coefficient, controlling for age and gender; ρ: posterior median correlation; CI: credible interval."
+  ) |>
+  tab_options(table.font.names = "Arial")
+```
+
+## Staircase development and fatigue
+
+Offers were selected by interleaved staircases that adapt the effort and reward levels to each participant's choices. Below, we describe how the offered effort and reward levels developed over the course of the task, and examine whether performance declined from the first to the second block (fatigue) and whether the devaluation effect depended on the order of the conditions.
+
+```{r}
+#| label: staircase-exp2
+
+# trial-level offers for the analysed sample, numbered within each condition
+trials2 <- data$game |>
+  dplyr::filter(phase == "game", task_condition %in% c("baseline", "devalued"),
+                subj_id %in% params$subj_id) |>
+  dplyr::group_by(subj_id, task_condition) |>
+  dplyr::arrange(trial, .by_group = TRUE) |>
+  dplyr::mutate(position = dplyr::row_number()) |>
+  dplyr::ungroup() |>
+  dplyr::mutate(effort_lvl = dplyr::dense_rank(offerEffort),   # 1 = lowest effort
+                reward_lvl = dplyr::dense_rank(offerReward)) |> # 1 = lowest reward
+  dplyr::left_join(dplyr::select(params, subj_id, group, order), by = "subj_id")
+
+stopifnot(identical(sort(unique(trials2$effort_lvl)), 1:4),
+          identical(sort(unique(trials2$reward_lvl)), 1:4),
+          all(dplyr::count(trials2, subj_id, task_condition)$n == 32))
+
+# share of low-effort, high-reward offers (effort 1, reward 3-4) and of the hardest offer, by task half
+trials2 |>
+  dplyr::mutate(half = ifelse(position <= 16, "first half", "second half")) |>
+  dplyr::group_by(task_condition, half) |>
+  dplyr::summarise(pct_easy    = 100 * mean(effort_lvl == 1 & reward_lvl >= 3),
+                   pct_hardest = 100 * mean(effort_lvl == 4 & reward_lvl == 1),
+                   .groups = "drop") |>
+  knitr::kable(digits = 3)
+
+# pooled across conditions, for the text
+trials2 |>
+  dplyr::mutate(half = ifelse(position <= 16, "first half", "second half")) |>
+  dplyr::group_by(half) |>
+  dplyr::summarise(pct_easy = 100 * mean(effort_lvl == 1 & reward_lvl >= 3)) |>
+  knitr::kable(digits = 3)
+
+# figure panel: mean offered effort and reward level by trial
+stair_plot <- function(d, cond_var, title) {
+  d |>
+    dplyr::group_by(condition = .data[[cond_var]], position) |>
+    dplyr::summarise(effort = mean(effort_lvl), reward = mean(reward_lvl), .groups = "drop") |>
+    tidyr::pivot_longer(c(effort, reward), names_to = "offer", values_to = "level") |>
+    ggplot2::ggplot(ggplot2::aes(position, level, colour = condition)) +
+    ggplot2::geom_line(linewidth = 0.7) +
+    ggplot2::facet_wrap(~ offer, labeller = ggplot2::as_labeller(
+      c(effort = "Offered effort level", reward = "Offered reward level"))) +
+    ggplot2::scale_y_continuous(limits = c(1, 4), breaks = 1:4) +
+    scale_colour_viridis_d(option = "magma", begin = 0.3, end = 0.7, name = NULL) +
+    ggplot2::labs(x = "Trial", y = "Mean level", colour = NULL, title = title) +
+    ggplot2::theme_classic()
+}
+fig_stair_exp2 <- stair_plot(trials2, "task_condition", "")
+fig_stair_exp2
+saveRDS(fig_stair_exp2, here::here("output", "fig_staircase_exp2.RDS"))
+```
+
+```{r}
+#| label: fatigue-exp2
+
+# order: BD = baseline first, DB = devalued first
+stopifnot(all(params$order %in% c("BD", "DB")))
+
+# check the order coding against block start times (should be diagonal)
+first_block <- data$game_meta |>
+  dplyr::filter(task_condition %in% c("baseline", "devalued"), subj_id %in% params$subj_id) |>
+  dplyr::group_by(subj_id) |>
+  dplyr::slice_min(start_time, n = 1, with_ties = FALSE) |>
+  dplyr::ungroup()
+table(order = params$order[match(first_block$subj_id, params$subj_id)],
+      first_block = first_block$task_condition)
+table(params$order)
+
+ord2  <- params |>
+  dplyr::mutate(a_first  = ifelse(order == "BD", a_baseline, a_devalued),
+                a_second = ifelse(order == "BD", a_devalued, a_baseline))
+in_bd <- ord2$order == "BD"
+
+rbind(
+  # positive = lower acceptance bias in the second block
+  block_first_minus_second = bf_summary(BayesFactor::ttestBF(ord2$a_first, ord2$a_second, paired = TRUE, rscale = 1/3), "delta"),
+  # does the devaluation effect depend on order? (baseline first − devalued first)
+  order_x_condition        = bf_summary(BayesFactor::ttestBF(ord2$devaluation_sens[in_bd], ord2$devaluation_sens[!in_bd], rscale = 1/3), "delta")
+) |>
+  knitr::kable(digits = 3)
+
+# performance on accepted challenges, first vs second block
+perf2 <- trials2 |>
+  dplyr::filter(choice == 1) |>
+  dplyr::mutate(block = ifelse((order == "BD") == (task_condition == "baseline"), "first", "second")) |>
+  dplyr::group_by(subj_id, block) |>
+  dplyr::summarise(success = mean(goalClicks - clicks <= 0),   # as in task-accepted-sucess-rate
+                   click_ratio = mean(clicks / goalClicks), .groups = "drop") |>
+  tidyr::pivot_wider(names_from = block, values_from = c(success, click_ratio)) |>
+  tidyr::drop_na()
+
+dplyr::summarise(perf2, dplyr::across(-subj_id, ~ 100 * mean(.x))) |> knitr::kable(digits = 3)
+
+rbind(
+  success     = bf_summary(BayesFactor::ttestBF(perf2$success_first, perf2$success_second, paired = TRUE, rscale = 1/3), "delta"),
+  click_ratio = bf_summary(BayesFactor::ttestBF(perf2$click_ratio_first, perf2$click_ratio_second, paired = TRUE, rscale = 1/3), "delta")
+) |>
+  knitr::kable(digits = 3)
+```
+
+## Groups defined by BSMAS scores
+
+Exploratory sensitivity analysis with groups defined by a published BSMAS cut-off for problematic social media use (19 or above; Bányai et al., 2017) instead of the self-identification item.
+
+```{r}
+#| label: bsmas-groups
+#| cache: false
+
+stopifnot(!anyNA(data_params$bsmas_sum))
+
+# BSMAS-defined groups: at or above the cut-off of 19
+bsmas_high <- data_params$bsmas_sum >= 19
+
+# participants at or above the cut-off, by self-identified group
+table(self_identified = data_params$group,
+      bsmas_19 = ifelse(bsmas_high, "at or above", "below"))
+
+# Bayes factor, posterior median delta and 95% CI (same settings as the main analyses)
+bsmas_bf_row <- function(x, y) {
+  bf <- BayesFactor::ttestBF(x = x, y = y, paired = FALSE, rscale = 1/3)
+  delta <- bf_posterior(bf, iterations = 10000)[, "delta"]
+  c(bf10 = exp(bf@bayesFactor$bf), est = median(delta),
+    lo = unname(quantile(delta, 0.025)), hi = unname(quantile(delta, 0.975)))
+}
+
+# group comparisons: lower- minus higher-severity group
+bsmas_group_tests <- function(high) {
+  rbind(
+    devaluation_sens = bsmas_bf_row(data_params$devaluation_sens[!high], data_params$devaluation_sens[high]),
+    wanting          = bsmas_bf_row(data_params$a_baseline[!high], data_params$a_baseline[high]),
+    dissociation     = bsmas_bf_row(data_params$wl_baseline[!high], data_params$wl_baseline[high])
+  )
+}
+
+# self-identified groups (reproduces the main results) and BSMAS-defined groups
+res_selfid <- bsmas_group_tests(data_params$group == "addiction")
+res_bsmas  <- bsmas_group_tests(bsmas_high)
+res_bsmas
+```
+
+We further examine stricter definitions of problematic use: the polythetic BSMAS criterion (four or more items endorsed 'often' or 'very often'; Andreassen et al., 2016) and functional impairment on the WSAS (scores of 10 or above, and above 20; Mundt et al., 2002), and how these overlap with the self-identified groups.
+
+```{r}
+#| label: severity-thresholds
+#| cache: false
+
+# stricter severity thresholds and their overlap with the self-identified groups
+bsmas_items <- dplyr::select(data_params, dplyr::matches("^bsmas_\\d{2}$"))
+stopifnot(ncol(bsmas_items) == 6, all(as.matrix(bsmas_items) %in% 1:5), !anyNA(data_params$wsas5_sum))
+
+# BSMAS criteria endorsed 'often' (4) or 'very often' (5)
+data_params$bsmas_n_crit <- rowSums(bsmas_items >= 4)
+bsmas_poly <- data_params$bsmas_n_crit >= 4   # polythetic criterion (Andreassen et al., 2016)
+wsas_10    <- data_params$wsas5_sum >= 10     # significant functional impairment (Mundt et al., 2002)
+wsas_20    <- data_params$wsas5_sum > 20      # moderately severe impairment or worse
+
+thr <- list(`BSMAS >= 19`         = data_params$bsmas_sum >= 19,
+            `BSMAS >= 3 criteria` = data_params$bsmas_n_crit >= 3,
+            `BSMAS polythetic`    = bsmas_poly,
+            `WSAS >= 10`          = wsas_10,
+            `WSAS > 20`           = wsas_20)
+ctrl <- data_params$group == "control"
+n_pct <- function(x) sprintf("%d (%.3f%%)", sum(x), 100 * mean(x))
+do.call(rbind, lapply(names(thr), function(k) {
+  x <- thr[[k]]
+  data.frame(threshold = k, total = n_pct(x), control = n_pct(x[ctrl]), addiction = n_pct(x[!ctrl]))
+}))
+
+# concordance between impairment and the BSMAS thresholds
+table(`WSAS >= 10` = wsas_10, `BSMAS >= 19` = data_params$bsmas_sum >= 19)
+table(`WSAS >= 10` = wsas_10, `BSMAS polythetic` = bsmas_poly)
+```
+
+```{r}
+#| label: severity-threshold-tests
+#| cache: false
+
+res_poly   <- bsmas_group_tests(bsmas_poly)
+res_wsas10 <- bsmas_group_tests(wsas_10)
+
+fmt_row <- function(res) sprintf("BF10 = %s; δ = %.3f [%.3f, %.3f]",
+                                 vapply(res[, "bf10"], fmt_bf, character(1)), res[, "est"], res[, "lo"], res[, "hi"])
+data.frame(analysis = rownames(res_poly), polythetic = fmt_row(res_poly), wsas_10 = fmt_row(res_wsas10))
+```
+
+```{r}
+#| label: bsmas-groups-table
+
+fmt_est_bsmas <- function(res) sprintf("δ = %.3f [%.3f, %.3f]", res[, "est"], res[, "lo"], res[, "hi"])
+
+tibble::tibble(
+  analysis   = c("Devaluation sensitivity (H2)", "Wanting (baseline)", "Wanting-liking dissociation (baseline)"),
+  bf_selfid  = vapply(res_selfid[, "bf10"], fmt_bf, character(1)),  est_selfid = fmt_est_bsmas(res_selfid),
+  bf_bsmas   = vapply(res_bsmas[, "bf10"], fmt_bf, character(1)),   est_bsmas  = fmt_est_bsmas(res_bsmas),
+  bf_poly    = vapply(res_poly[, "bf10"], fmt_bf, character(1)),    est_poly   = fmt_est_bsmas(res_poly),
+  bf_wsas    = vapply(res_wsas10[, "bf10"], fmt_bf, character(1)),  est_wsas   = fmt_est_bsmas(res_wsas10)
+) |>
+  gt::gt() |>
+  gt::tab_header(title = gt::md("**Table S7**"),
+                 subtitle = "Experiment 2: group comparisons with groups defined by self-identification and by severity thresholds") |>
+  gt::tab_spanner(label = sprintf("Self-identified (control: n = %d; addiction: n = %d)", sum(ctrl), sum(!ctrl)),
+                  columns = c(bf_selfid, est_selfid)) |>
+  gt::tab_spanner(label = sprintf("BSMAS ≥ 19 (below: n = %d; at or above: n = %d)", sum(!bsmas_high), sum(bsmas_high)),
+                  columns = c(bf_bsmas, est_bsmas)) |>
+  gt::tab_spanner(label = sprintf("BSMAS polythetic (not met: n = %d; met: n = %d)", sum(!bsmas_poly), sum(bsmas_poly)),
+                  columns = c(bf_poly, est_poly)) |>
+  gt::tab_spanner(label = sprintf("WSAS ≥ 10 (below: n = %d; at or above: n = %d)", sum(!wsas_10), sum(wsas_10)),
+                  columns = c(bf_wsas, est_wsas)) |>
+  gt::cols_label(analysis = "Analysis",
+                 bf_selfid = gt::html("BF<sub>10</sub>"), est_selfid = "Estimate [95% CI]",
+                 bf_bsmas  = gt::html("BF<sub>10</sub>"), est_bsmas  = "Estimate [95% CI]",
+                 bf_poly   = gt::html("BF<sub>10</sub>"), est_poly   = "Estimate [95% CI]",
+                 bf_wsas   = gt::html("BF<sub>10</sub>"), est_wsas   = "Estimate [95% CI]") |>
+  gt::tab_source_note("δ: posterior median standardised effect size, coded as the lower- minus the higher-severity group. Bayesian independent-samples t-tests (prior scale 1/3), as in the main analyses. BSMAS cut-off: Bányai et al. (2017); polythetic criterion (score of 4 or 5 on at least four of six items): Andreassen et al. (2016); WSAS ≥ 10, significant functional impairment: Mundt et al. (2002).")
+```
+
+# Group Difference
+
+Examine group differences in liking at baseline.
+
+```{r}
+#| label: group-differences-liking
+#| tbl-cap: "Bayesian independent t-test for group differences in liking at baseline and devaluation"
+#| warning: false
+#| message: false
+#| echo: false
+
+
+tbf_1 <- BayesFactor::ttestBF(data_params$liking_b[data_params$group == "control"],
+        data_params$liking_b[data_params$group == "addiction"],
+        paired = FALSE,
+        rscale = 1/3)
+
+# extract bayesfactor
+bf10_tbf <- extractBF(tbf_1)$bf
+
+# draw posterior samples
+posterior_samples <- bf_posterior(tbf_1, iterations = 10000, index = 1)
+
+# extract delta standaridsed effect size
+delta_posterior_samples <- posterior_samples[, "delta"]
+
+# extract credible interval
+credible_interval_tbf <- quantile(posterior_samples[, "delta"], probs = c(0.025, 0.975))
+
+# compute posterior statistics from samples
+delta_mean_one   <- round(mean(delta_posterior_samples), 3)
+delta_median_one <- round(median(delta_posterior_samples), 3)
+delta_sd_one     <- round(sd(delta_posterior_samples), 3)
+delta_ci_one     <- round(quantile(delta_posterior_samples, probs = c(0.025, 0.975)), 3)
+```
+
+The ***BF10*** **of `r fmt_bf(bf10_tbf)`** for the group difference in *liking* at baseline indicates `r bf_evidence(bf10_tbf)`. The median standardised effect size (control − addiction) is **`r sprintf("%.3f", delta_median_one)`**, with a *95% Credible Interval* from `r sprintf("%.3f", delta_ci_one[1])` to `r sprintf("%.3f", delta_ci_one[2])`.
+
+Examine group differences in liking at devaluation.
+
+```{r}
+#| label: group-differences-liking-devaluation
+#| tbl-cap: "Bayesian independent t-test for group differences in liking at devaluation"
+#| warning: false
+#| message: false
+#| echo: false
+
+tbf_2 <- BayesFactor::ttestBF(data_params$liking_d[data_params$group == "control"],
+        data_params$liking_d[data_params$group == "addiction"],
+        paired = FALSE,
+        rscale = 1/3)
+
+# extract bayesfactor
+bf10_tbf <- extractBF(tbf_2)$bf
+
+# draw posterior samples
+posterior_samples <- bf_posterior(tbf_2, iterations = 10000, index = 1)
+
+# extract delta standaridsed effect size
+delta_posterior_samples <- posterior_samples[, "delta"]
+
+# extract credible interval
+credible_interval_tbf <- quantile(posterior_samples[, "delta"], probs = c(0.025, 0.975))
+
+# compute posterior statistics from samples
+delta_mean_one   <- round(mean(delta_posterior_samples), 3)
+delta_median_one <- round(median(delta_posterior_samples), 3)
+delta_sd_one     <- round(sd(delta_posterior_samples), 3)
+delta_ci_one     <- round(quantile(delta_posterior_samples, probs = c(0.025, 0.975)), 3)
+```
+
+The ***BF10*** **of `r fmt_bf(bf10_tbf)`** for the group difference in *liking* under devaluation indicates `r bf_evidence(bf10_tbf)`. The median standardised effect size (control − addiction) is **`r sprintf("%.3f", delta_median_one)`**, with a *95% Credible Interval* from `r sprintf("%.3f", delta_ci_one[1])` to `r sprintf("%.3f", delta_ci_one[2])`.
+
+Examine difference scores.
+
+```{r}
+#| label: group-differences-liking-diff
+#| tbl-cap: "Bayesian independent t-test for group differences in liking difference scores (liking_b - liking_d)"
+#| warning: false
+#| message: false
+#| echo: false
+
+data_params %<>%
+  dplyr::mutate(liking_diff = liking_b - liking_d)
+
+tbf_3 <- BayesFactor::ttestBF(data_params$liking_diff[data_params$group == "control"],
+                     data_params$liking_diff[data_params$group == "addiction"],
+                     paired = FALSE, rscale = 1/3)
+
+# extract bayesfactor
+bf10_tbf <- extractBF(tbf_3)$bf
+
+# draw posterior samples
+posterior_samples <- bf_posterior(tbf_3, iterations = 10000, index = 1)
+
+# extract delta standaridsed effect size
+delta_posterior_samples <- posterior_samples[, "delta"]
+
+# extract credible interval
+credible_interval_tbf <- quantile(posterior_samples[, "delta"], probs = c(0.025, 0.975))
+
+# compute posterior statistics from samples
+delta_mean_one   <- round(mean(delta_posterior_samples), 3)
+delta_median_one <- round(median(delta_posterior_samples), 3)
+delta_sd_one     <- round(sd(delta_posterior_samples), 3)
+delta_ci_one     <- round(quantile(delta_posterior_samples, probs = c(0.025, 0.975)), 3)
+```
+
+The Bayes factor for the group difference in *liking* difference scores (baseline − devalued) is **`r fmt_bf(bf10_tbf)`** (`r bf_evidence(bf10_tbf)`). The effect size is expressed as control − addiction. The median standardised effect size is **`r sprintf("%.3f", delta_median_one)`** with a 95% Credible Interval ranging from `r sprintf("%.3f", delta_ci_one[1])` to `r sprintf("%.3f", delta_ci_one[2])`.
+
+Next, we fit a linear regression model examining the differential effectiveness of the devaluation manipulation for the two groups, taking into consideration the group differences in liking.
+
+```{r}
+#| label: regression-devaluation-sensitivity
+#| cache: false
+#| warning: false
+#| message: false
+
+# standardise outcome and continuous predictors (group stays a binary contrast, addiction = reference)
+d_bm <- data_params |>
+  dplyr::select(group, age, liking_diff, devaluation_sens) |>
+  tidyr::drop_na() |>
+  dplyr::mutate(
+    group         = factor(group, levels = c("addiction", "control")),
+    ds_z          = as.numeric(scale(devaluation_sens)),
+    age_z         = as.numeric(scale(age)),
+    liking_diff_z = as.numeric(scale(liking_diff))
+  ) |>
+  as.data.frame()
+
+# devaluation sensitivity taking into consideration the liking difference effect
+brms_mod <- brms::brm(
+  ds_z ~ group + age_z + liking_diff_z,
+  data = d_bm,
+  family = gaussian(),
+  prior = prior(normal(0, 5), class = "b"),
+  chains = 4,
+  iter = 10000,
+  warmup = 500,
+  cores = 4,
+  seed = 777,
+  control = list(max_treedepth = 15, adapt_delta = 0.95)
+)
+
+set.seed(777)
+brms_mod_std <- parameters::model_parameters(
+  brms_mod, centrality = "median", ci = 0.95
+)
+print(brms_mod_std, digits = 3)
+```
+
+Controlling for *age* and the group difference in *liking* change, the group effect on devaluation sensitivity (control − addiction) was `r fmt_beta(brms_mod_std, "groupcontrol")`. For *age*, `r fmt_beta(brms_mod_std, "age_z")`; for the *liking* difference, `r fmt_beta(brms_mod_std, "liking_diff_z")`.
+
+## Liking and self-reported addiction (continuous)
+
+In the below we examine *liking* against self-reported addiction (BSMAS) as a continuous measure, rather than by group.
+
+```{r}
+#| label: liking-bsmas
+#| cache: false
+
+# linear: Bayesian correlation
+liking_vars <- c(
+  baseline = "liking_b",
+  devalued = "liking_d",
+  change   = "liking_diff"  # baseline - devalued
+)
+
+liking_bsmas <- purrr::imap_dfr(liking_vars, function(var, name) {
+  d <- data_params |>
+    dplyr::transmute(liking = .data[[var]], bsmas = bsmas_sum) |>
+    tidyr::drop_na() |>
+    dplyr::mutate(
+      liking_z = as.numeric(scale(liking)),
+      bsmas_z  = as.numeric(scale(bsmas)),
+      bsmas_z2 = bsmas_z^2
+    ) |>
+    as.data.frame()
+
+  # linear association
+  bf_lin <- BayesFactor::correlationBF(d$liking, d$bsmas, rscale = 1/3)
+  rho    <- as.numeric(bf_posterior(bf_lin, iterations = 10000)[, "rho"])
+
+  # nonlinear association: quadratic term over and above the linear term
+  bf_full <- BayesFactor::lmBF(liking_z ~ bsmas_z + bsmas_z2, data = d, rscaleCont = 1/3, progress = FALSE)
+  bf_red  <- BayesFactor::lmBF(liking_z ~ bsmas_z, data = d, rscaleCont = 1/3, progress = FALSE)
+  post    <- bf_posterior(bf_full, iterations = 10000)
+  idx_q   <- grep("^bsmas_z2", colnames(post))
+  stopifnot(length(idx_q) == 1)
+  b_quad  <- as.numeric(post[, idx_q])
+
+  data.frame(
+    outcome      = name,
+    n            = nrow(d),
+    bf10_lin     = BayesFactor::extractBF(bf_lin)$bf,
+    rho_median   = median(rho),
+    rho_low      = unname(quantile(rho, 0.025)),
+    rho_high     = unname(quantile(rho, 0.975)),
+    bf10_quad    = BayesFactor::extractBF(bf_full / bf_red)$bf,
+    bquad_median = median(b_quad),
+    bquad_low    = unname(quantile(b_quad, 0.025)),
+    bquad_high   = unname(quantile(b_quad, 0.975))
+  )
+})
+
+knitr::kable(liking_bsmas, digits = 3)
+
+# helpers for inline reporting
+lik_row  <- function(o) liking_bsmas[liking_bsmas$outcome == o, , drop = FALSE]
+lik_lin  <- function(o) {
+  r <- lik_row(o)
+  sprintf("BF10 = %s, ρ = %.3f, 95%% CI [%.3f, %.3f]", fmt_bf(r$bf10_lin), r$rho_median, r$rho_low, r$rho_high)
+}
+lik_quad <- function(o) {
+  r <- lik_row(o)
+  sprintf("BF10 = %s, quadratic coefficient = %.3f, 95%% CI [%.3f, %.3f]", fmt_bf(r$bf10_quad), r$bquad_median, r$bquad_low, r$bquad_high)
+}
+```
+
+**Linear associations.** Baseline *liking*: `r lik_lin("baseline")` (`r bf_evidence(lik_row("baseline")$bf10_lin)`). Devalued *liking*: `r lik_lin("devalued")` (`r bf_evidence(lik_row("devalued")$bf10_lin)`). *Liking* change (baseline − devalued): `r lik_lin("change")` (`r bf_evidence(lik_row("change")$bf10_lin)`).
+
+**Nonlinear associations** (quadratic BSMAS term over and above the linear term). Baseline *liking*: `r lik_quad("baseline")` (`r bf_evidence(lik_row("baseline")$bf10_quad)`). Devalued *liking*: `r lik_quad("devalued")` (`r bf_evidence(lik_row("devalued")$bf10_quad)`). *Liking* change: `r lik_quad("change")` (`r bf_evidence(lik_row("change")$bf10_quad)`).
+
+```{r}
+#| label: fig-liking-bsmas
+#| fig-cap: "Association between self-reported addiction (BSMAS) and liking of TikTok rewards. Solid lines show linear fits (with 95% confidence band) and dashed lines quadratic fits across the full sample."
+#| fig-width: 12
+#| fig-height: 4.5
+
+set.seed(777)  # reproducible jitter
+
+liking_labels <- c(
+  liking_b    = "Liking (baseline)",
+  liking_d    = "Liking (devalued)",
+  liking_diff = "Liking change (baseline − devalued)"
+)
+
+liking_panels <- purrr::imap(liking_labels, function(lab, var) {
+  data_params |>
+    dplyr::filter(!is.na(.data[[var]]), !is.na(bsmas_sum)) |>
+    ggplot(aes(x = bsmas_sum, y = .data[[var]])) +
+    geom_jitter(aes(colour = group), width = 0.25, height = 0, alpha = 0.7, size = 2) +
+    geom_smooth(method = "lm", formula = y ~ x, se = TRUE,
+                colour = "black", linewidth = 1, alpha = 0.15) +
+    geom_smooth(method = "lm", formula = y ~ poly(x, 2), se = FALSE,
+                colour = "black", linetype = "dashed", linewidth = 1) +
+    scale_colour_viridis_d(option = "magma", begin = 0.3, end = 0.7, name = NULL,
+                           labels = c("addiction" = "Self-identified addiction", "control" = "Control")) +
+    labs(x = "Self-reported addiction (BSMAS)", y = lab) +
+    theme_custom()
+})
+
+fig_liking_bsmas <- patchwork::wrap_plots(liking_panels, nrow = 1, guides = "collect") +
+  patchwork::plot_annotation(tag_levels = "A") &
+  theme(legend.position = "bottom")
+
+print(fig_liking_bsmas)
+
+ggplot2::ggsave(
+  filename = here::here("output", "figures", "experiment2", "fig-liking-bsmas.png"),
+  plot = fig_liking_bsmas, dpi = 600, width = 12, height = 4.5, bg = "white"
+)
+```
+
+# Replication
+
+In a previous experiment we examined whether social media users exhibit 'incentive sensitisation' for social media rewards. To this end, we quantified the relative strength of participants' *wanting* and *liking* of TikTok and Netflix rewards. We can perform a similar analysis here by quantifying the relative strength of *wanting* and *liking* for the baseline condition.
+
+```{r}
+#| label: fig-wl-baseline
+#| fig-cap: "Wanting-liking difference for TikTok rewards presented for the addicted and control group."
+#| fig-width: 8
+#| fig-height: 6
+
+# apply z-transformation for consistent formatting
+a_mean <- mean(c(data_params$a_devalued, data_params$a_baseline), na.rm = TRUE)
+a_sd <- sd(c(data_params$a_devalued, data_params$a_baseline), na.rm = TRUE)
+
+# get the mean and standard deviation for liking estimates (across conditions)
+strap_mean <- mean(c(data_params$liking_b, data_params$liking_d), na.rm = TRUE)
+strap_sd <- sd(c(data_params$liking_b, data_params$liking_d), na.rm = TRUE)
+
+# z-transform variables
+data_params <- data_params |>
+  dplyr::mutate(
+    # wanting estimates
+    a_devalued_z = (a_devalued - a_mean) / a_sd,
+    a_baseline_z = (a_baseline - a_mean) / a_sd,
+
+    # liking estimates
+    strap_devalued_avg_z = (liking_d - strap_mean) / strap_sd,
+    strap_baseline_avg_z = (liking_b - strap_mean) / strap_sd,
+
+    # wanting liking difference
+    wl_baseline_z = a_baseline_z - strap_baseline_avg_z,
+    wl_devalued_z = a_devalued_z - strap_devalued_avg_z
+  )
+
+# format data to include wanting-liking dissociations
+data_params %<>%
+  dplyr::mutate(wl_baseline = a_baseline - liking_b,
+         wl_devalued = a_devalued - liking_d)
+
+medians <- data_params |>
+  group_by(group) |>
+  dplyr::summarise(median_val = median(wl_baseline_z, na.rm = TRUE))
+
+p_wl_diff_dens <- data_params |>
+  ggplot(aes(x = wl_baseline_z, fill = group)) +
+  geom_density(alpha = .7, outline.type = "lower", colour = NA) +
+  ggdist::stat_interval(
+    aes(y = -0.025, colour = group),
+    position = position_dodge(width = 0.04),
+    orientation = "horizontal",
+    linewidth = 3,
+    alpha = 0.3,
+    show.legend = FALSE
+  ) +
+    geom_point(
+    data = medians,
+    aes(x = median_val, y = -0.025, fill = group, colour = group),
+    size = 2,
+    shape = 19,
+    alpha = 1,
+    stroke = 1,
+    position = position_dodge(width = 0.04, orientation = "y"),
+    inherit.aes = FALSE,
+    show.legend = FALSE
+  ) +
+  theme_bw() +
+  scale_fill_viridis_d(option = "magma", begin = 0.3, end = 0.7, name = NULL, labels = c("addiction" = "Addiction", "control" = "Control")) +
+  scale_colour_viridis_d(option = "magma", begin = 0.3, end = 0.7, name = NULL,  labels = c("addiction" = "Addiction", "control" = "Control")) +
+  theme_custom() +
+  scale_x_continuous(limits = c(NA, NA), breaks = seq(-4,4,1)) +
+  scale_y_continuous(breaks = seq(0, 0.4, 0.1), limits = c(-0.05, 0.45)) +
+  theme_custom() +
+  theme(legend.title = element_blank(),
+        legend.position = c(0.15, 0.925),
+        legend.background = element_blank(),
+        legend.key = element_blank()) +
+  labs(x = "Wanting-liking dissociation (z)", y = "Density", fill = "Condition")
+
+saveRDS(p_wl_diff_dens, here::here("output", "rds", "gg_wantlike_exp2.rds"))
+
+print(p_wl_diff_dens)
+
+ggplot2::ggsave(
+  filename = here::here("output", "figures", "experiment2", "fig-wl-baseline-distribution.png"),
+  plot = p_wl_diff_dens, width = 8, height = 6, dpi = 800, bg = "white"
+)
+```
+
+@fig-wl-baseline illustrates the distribution of wanting-liking dissociation scores for the control and addiction group. Here, positive values indicate higher *wanting* than *liking*, whereas negative values indicate higher *liking* than *wanting*. The distributions of the two groups look highly similar and we furhter investigate this in the subsequent chunk.
+
+```{r}
+#| label: replication-wldifference
+#| tbl-cap: "Bayesian independent t-test for the group difference in the wanting-liking dissociation at baseline"
+
+tbf_rep <- BayesFactor::ttestBF(data_params$wl_baseline[data_params$group == "control"],
+                     data_params$wl_baseline[data_params$group == "addiction"],
+                     paired = FALSE, rscale = 1/3)
+
+# extract bayesfactor
+bf10_tbf <- extractBF(tbf_rep)$bf
+
+# draw posterior samples
+posterior_samples <- bf_posterior(tbf_rep, iterations = 10000, index = 1)
+
+# extract delta standaridsed effect size
+delta_posterior_samples <- posterior_samples[, "delta"]
+
+# extract credible interval
+credible_interval_tbf <- quantile(posterior_samples[, "delta"], probs = c(0.025, 0.975))
+
+# compute posterior statistics from samples
+delta_mean   <- round(mean(delta_posterior_samples), 3)
+delta_median <- round(median(delta_posterior_samples), 3)
+delta_sd     <- round(sd(delta_posterior_samples), 3)
+delta_ci     <- round(quantile(delta_posterior_samples, probs = c(0.025, 0.975)), 3)
+```
+
+The Bayes factor for the group difference (control − addiction) in the wanting-liking dissociation at baseline is **`r fmt_bf(bf10_tbf)`** (`r bf_evidence(bf10_tbf)`). The median standardised effect size is **`r sprintf("%.3f", delta_median)`** with a 95% Credible Interval ranging from `r sprintf("%.3f", delta_ci[1])` to `r sprintf("%.3f", delta_ci[2])`.
+
+### Adjusted Condition Effect
+
+Below, I examine whether the group difference in the wanting-liking dissociation at baseline changes when accounting for *age* and *gender*.
+
+```{r}
+#| label: wl-exp2-control-demo
+#| cache: false
+#| warning: false
+#| message: false
+#| output: false
+
+# addiction as reference level, so the group coefficient (control - addiction)
+data_wl2 <- data_params |>
+  dplyr::select(group, age, gender, wl_baseline) |>
+  dplyr::mutate(
+    group  = factor(group, levels = c("addiction", "control")),
+    gender = factor(gender),
+    age_z  = as.numeric(scale(age)),
+    wl_z   = as.numeric(scale(wl_baseline))
+  ) |>
+  as.data.frame()
+
+# Bayesian regression with age and gender as covariates
+model_wl2_demographic <- brms::brm(
+  wl_z ~ group + age_z + gender,
+  data = data_wl2,
+  family = gaussian(),
+  prior = prior(normal(0, 5), class = "b"),
+  chains = 4,
+  iter = 10000,
+  warmup = 500,
+  cores = 4,
+  seed = 777,
+  control = list(max_treedepth = 15, adapt_delta = 0.95)
+)
+
+# standardised coefficients (model fitted on standardised variables, so no refit is needed)
+set.seed(777)
+pars_wl2 <- parameters::model_parameters(
+  model_wl2_demographic, ci = 0.95, centrality = "median"
+)
+
+# Bayes factors: full model vs model omitting each term
+set.seed(777)
+bf_top_wl2 <- BayesFactor::generalTestBF(
+  wl_z ~ group + age_z + gender,
+  data = data_wl2,
+  whichModels = "top",
+  rscaleFixed = (1/3) / sqrt(2),
+  rscaleCont  = 1/3,
+  progress = FALSE
+)
+bf_top_wl2 <- bf_recompute(bf_top_wl2, iterations = 500000)
+```
+
+```{r}
+#| label: wl-exp2-control-demo-print
+
+print(pars_wl2, digits = 3, ci_digits = 3)
+bf_top_wl2
+sprintf("%.3f", 1 / BayesFactor::extractBF(bf_top_wl2)$bf)   # BF10 in the order shown in bf_top_wl2
+```
+
+After adjusting for *age* and *gender*, the group difference in the wanting-liking dissociation (control − addiction) was `r fmt_beta(pars_wl2, "groupcontrol")`, BF10 = `r fmt_bf(bf10_omit(bf_top_wl2, "group"))` (`r bf_evidence(bf10_omit(bf_top_wl2, "group"))`). For *age*, `r fmt_beta(pars_wl2, "age_z")`, BF10 = `r fmt_bf(bf10_omit(bf_top_wl2, "age_z"))`; for *gender* (male vs female), `r fmt_beta(pars_wl2, "gendermale")`, with BF10 = `r fmt_bf(bf10_omit(bf_top_wl2, "gender"))` for gender as a whole.
+
+Next, I visualised the correlation between these scores and the self-reported TikTok addiction (BSMAS)
+
+```{r}
+gg_wlbsmas_exp2 <- data_params |>
+  ggplot(aes(y = bsmas_sum, x = wl_baseline_z)) +
+
+  # scatterplot with jitter for visibility
+  geom_jitter(aes(fill = group, colour = group),
+    width = 0.45,
+    alpha = 0.85,
+    height = 0.15,
+    size = 2.8,
+    shape = 19,
+    stroke = 0.8
+  ) +
+
+    # regression line - one per group
+  geom_smooth(aes(group = group, color = group, fill = group),
+    method = "lm", se = TRUE, show.legend = FALSE,
+    linewidth = 1.2, alpha = 0.25,
+    linetype = "solid"
+  ) +
+  # add regression equation - one per group
+  ggpmisc::stat_poly_eq(
+    aes(group = group, color = group,
+        label = paste(..eq.label.., ..rr.label.., sep = "~~~")),
+    formula = y ~ x,
+    label.x = "right",
+    label.y = c(0.95, 0.85),
+    rr.digits = 3,
+    coef.digits = 3,
+    parse = TRUE,
+    size = 5
+  ) +
+  scale_colour_viridis_d(
+    option = "magma", begin = 0.3, end = 0.7, name = NULL, labels = c("addiction" = "Addiction", "control" = "Control")) +
+  scale_fill_viridis_d(
+    option = "magma", begin = 0.3, end = 0.7,
+    name = NULL, guide = "none", labels = c("addiction" = "Addiction", "control" = "Control")) +
+  labs(x = "Wanting-liking dissociation (z)", y = "Self-reported addiction") +
+  scale_y_continuous(breaks = seq(5, 30, 5), limits = c(4, 31), expand = expansion(mult = c(0.02, 0.02))) +
+  theme_custom() +
+  theme(legend.position = c(0.15, 0.925), legend.background = element_blank(), legend.key = element_blank())
+
+saveRDS(gg_wlbsmas_exp2, here::here("output", "rds", "gg_wlbsmas_exp2.rds"))
+
+```
+
+```{r}
+#|label: wl-explore-ttest
+
+#| label: wl-bayesian-results
+#| tbl-cap: "Bayesian independent t-test results"
+
+# bayesian independent ttest
+tbf_diff <- BayesFactor::ttestBF(
+  data_params$wl_baseline[data_params$group == "control"],
+  data_params$wl_baseline[data_params$group == "addiction"],
+  paired = FALSE,
+  rscale = 1/3
+)
+
+bf <- exp(tbf_diff@bayesFactor$bf)
+posterior <- bf_posterior(tbf_diff, iterations = 10000)
+delta <- as.vector(posterior[, "delta"])
+
+# results to demonstrate in table
+results <- data.frame(
+  `Bayes Factor (BF10)` = sprintf("%.3f", bf),
+  `Effect Size (δ)` = sprintf("%.3f", median(delta)),
+  `95% CI` = sprintf("[%.3f, %.3f]",
+                     quantile(delta, 0.025),
+                     quantile(delta, 0.975)),
+  `P(δ > 0.2)` = sprintf("%.3f%%", mean(delta > 0.2) * 100),
+  check.names = FALSE
+)
+
+# table output
+knitr::kable(results, align = "c") |>
+  kableExtra::kable_styling(
+    bootstrap_options = c("striped", "condensed"),
+    full_width = FALSE,
+    position = "center"
+  )
+```
+
+We further examine other potential correlates of the wanting-liking association.
+
+```{r}
+tbf_exp1 <- BayesFactor::correlationBF(
+  data_params$wl_baseline,
+  data_params$bisr21_sum,
+  rscale = 1/3
+)
+
+# extract bayesfactor
+bf10_exp1 <- extractBF(tbf_exp1)$bf
+
+# draw posterior samples
+posterior_samples_exp1 <- bf_posterior(tbf_exp1, iterations = 10000)
+
+# extract rho correlation estimate
+rho_samples_exp1 <- posterior_samples_exp1[, "rho"]
+
+# extract credible interval
+credible_interval_exp1 <- quantile(posterior_samples_exp1[, "rho"], probs = c(0.025, 0.975))
+
+# compute posterior statistics from samples
+rho_mean <- round(mean(rho_samples_exp1),3)
+rho_median <- round(median(rho_samples_exp1),3)
+rho_sd <- round(sd(rho_samples_exp1),3)
+rho_ci <- round(quantile(rho_samples_exp1, probs = c(0.025, 0.975)),3)
+```
+
+The ***BF10*** **of `r fmt_bf(bf10_exp1)`** indicates `r bf_evidence(bf10_exp1)` that the wanting-liking dissociation at baseline does not relate to the corresponding self-reported impulsivity score. The median correlation estimate is **`r sprintf("%.3f", rho_median)`**. The 95% Credible Interval of this correlation ranges from `r sprintf("%.3f", credible_interval_exp1[1])` to `r sprintf("%.3f", credible_interval_exp1[2])`.
+
+### Wanting, Devaluation, and Impulsivity
+
+Exploratory analyses examining whether *wanting* at baseline and devaluation sensitivity relate to impulsivity (BIS-R-21), using the same specification as the wanting-liking dissociation analysis above. Devaluation sensitivity is a_baseline − a_devalued, so higher values indicate a larger reduction in wanting under devaluation; an impulsivity/compulsivity account would predict a negative correlation.
+
+```{r}
+#| label: wanting-devaluation-impulsivity
+#| cache: false
+
+# Bayesian correlation, same settings as the BIS-R-21 analysis above (stretched beta prior, scale 1/3)
+impulsivity_cor <- function(x, y) {
+  ok   <- stats::complete.cases(x, y)
+  tbf  <- BayesFactor::correlationBF(x[ok], y[ok], rscale = 1/3)
+  post <- bf_posterior(tbf, iterations = 10000)
+  rho  <- as.vector(post[, "rho"])
+  list(
+    n     = sum(ok),
+    bf10  = BayesFactor::extractBF(tbf)$bf,
+    rho   = median(rho),
+    ci    = stats::quantile(rho, probs = c(0.025, 0.975)),
+    p_pos = mean(rho > 0)
+  )
+}
+
+# wanting (baseline acceptance bias) and impulsivity
+imp_want <- impulsivity_cor(data_params$a_baseline, data_params$bisr21_sum)
+
+# devaluation sensitivity (a_baseline - a_devalued) and impulsivity
+imp_devsens <- impulsivity_cor(data_params$devaluation_sens, data_params$bisr21_sum)
+
+# check
+c(wanting = imp_want$n, devaluation_sens = imp_devsens$n)
+
+# table output
+knitr::kable(
+  data.frame(
+    Signature = c("Wanting (baseline)", "Devaluation sensitivity"),
+    rho       = sprintf("%.3f", c(imp_want$rho, imp_devsens$rho)),
+    ci        = c(sprintf("[%.3f, %.3f]", imp_want$ci[1], imp_want$ci[2]),
+                  sprintf("[%.3f, %.3f]", imp_devsens$ci[1], imp_devsens$ci[2])),
+    BF10      = c(fmt_bf(imp_want$bf10), fmt_bf(imp_devsens$bf10)),
+    p_pos     = sprintf("%.1f%%", 100 * c(imp_want$p_pos, imp_devsens$p_pos)),
+    evidence  = c(bf_evidence(imp_want$bf10), bf_evidence(imp_devsens$bf10))
+  ),
+  col.names = c("Signature", "Correlation (ρ)", "95% CI", "Bayes Factor (BF10)", "Prob(ρ > 0)", "Evidence"),
+  align = c("l", "c", "c", "c", "c", "l")
+) |>
+  kableExtra::kable_styling(bootstrap_options = c("striped", "condensed"), full_width = FALSE, position = "center")
+```
+
+*Wanting* at baseline and BIS-R-21 impulsivity: ρ = `r sprintf("%.3f", imp_want$rho)`, 95% CI \[`r sprintf("%.3f", imp_want$ci[1])`, `r sprintf("%.3f", imp_want$ci[2])`\], BF10 = `r fmt_bf(imp_want$bf10)` (`r bf_evidence(imp_want$bf10)`).
+
+Devaluation sensitivity and BIS-R-21 impulsivity: ρ = `r sprintf("%.3f", imp_devsens$rho)`, 95% CI \[`r sprintf("%.3f", imp_devsens$ci[1])`, `r sprintf("%.3f", imp_devsens$ci[2])`\], BF10 = `r fmt_bf(imp_devsens$bf10)` (`r bf_evidence(imp_devsens$bf10)`).
+
+### Functional Impairment
+
+Exploratory analyses relating the neurocognitive signatures to functional impairment due to TikTok (WSAS). Bayesian correlations use the same specification as the main analyses (stretched beta prior, scale 1/3). Addiction accounts predict positive correlations with wanting and the wanting-liking dissociation, and a negative correlation with devaluation sensitivity (a_baseline − a_devalued).
+
+```{r}
+#| label: table2-correlates-exp2
+#| cache: false
+
+table2_cor <- function(x, y) {
+  x  <- as.numeric(x); y <- as.numeric(y)
+  ok <- stats::complete.cases(x, y)
+  tbf  <- BayesFactor::correlationBF(x[ok], y[ok], rscale = 1/3)
+  rho  <- as.vector(bf_posterior(tbf, iterations = 10000)[, "rho"])
+  data.frame(n = sum(ok), rho = median(rho),
+             ci_lower = unname(stats::quantile(rho, 0.025)), ci_upper = unname(stats::quantile(rho, 0.975)),
+             bf10 = BayesFactor::extractBF(tbf)$bf, p_pos = mean(rho > 0))
+}
+
+t2_e2 <- dplyr::bind_rows(list(
+  "WSAS ~ wanting (baseline)"      = table2_cor(data_params$wsas5_sum, data_params$a_baseline),
+  "WSAS ~ dissociation (baseline)" = table2_cor(data_params$wsas5_sum, data_params$wl_baseline),
+  "WSAS ~ devaluation sensitivity" = table2_cor(data_params$wsas5_sum, data_params$devaluation_sens)
+), .id = "Analysis")
+
+# check: all n should be 235
+t2_e2$n
+
+knitr::kable(
+  dplyr::transmute(t2_e2, Analysis, n,
+    `ρ [95% CI]` = sprintf("%.3f [%.3f, %.3f]", rho, ci_lower, ci_upper),
+    `BF₁₀`       = vapply(bf10, fmt_bf, character(1)),
+    `P(ρ > 0)`   = sprintf("%.1f%%", 100 * p_pos),
+    Evidence     = vapply(bf10, bf_evidence, character(1))),
+  align = c("l", "c", "c", "c", "c", "l")
+) |>
+  kableExtra::kable_styling(bootstrap_options = c("striped", "condensed"), full_width = TRUE)
+```
+
+#### Condition differences in computational parameters
+
+##### Reward sensitivity
+
+```{r}
+tbf <- BayesFactor::ttestBF(
+  data_params$kR_baseline,
+  data_params$kR_devalued,
+  paired = TRUE,
+  rscale = 1/3,
+)
+
+bf <- exp(tbf@bayesFactor$bf)
+
+# extract the posterior samples
+posterior_samples <- bf_posterior(tbf, iterations = 10000)
+
+# calculate the mean of the posterior distribution for delta
+estimated_correlation <- mean(posterior_samples[, "delta"])
+estimated_correlation_med <- median(posterior_samples[, "delta"])
+
+# get 95% credible interval
+credible_interval <- quantile(posterior_samples[, "delta"], probs = c(0.025, 0.975))
+
+tbf_chains <- bf_posterior(tbf, iterations = 10000)
+base::summary(tbf_chains)
+plot(tbf_chains[, "delta"])
+```
+
+The ***BF10*** **of `r fmt_bf(bf)`** indicates `r bf_evidence(bf)` that *reward sensitivity* does differ between the baseline and devalued conditions within subjects. The *95% Credible Interval* of the condition difference ranges from `r sprintf("%.3f", credible_interval[1])` to `r sprintf("%.3f", credible_interval[2])`. The median standardised effect size (baseline − devalued) is **`r sprintf("%.3f", estimated_correlation_med)`**.
+
+##### Reward-sensitivity Revaluation and Self-reported Addiction
+
+Exploratory analyses testing whether goal-directed revaluation, indexed by the reduction in reward sensitivity under devaluation (kR_baseline − kR_devalued; higher values indicate stronger revaluation), differed between groups or with self-reported addiction. Coding and priors match Hypothesis 2 (control − addiction; Cauchy prior, scale 1/3); a goal-directed deficit account predicts weaker revaluation in the self-identified addiction group (positive effect) and a negative correlation with BSMAS.
+
+```{r}
+#| label: reward-revaluation-group
+#| cache: false
+
+data_params$kR_reval <- data_params$kR_baseline - data_params$kR_devalued
+ctrl <- data_params$group == "control"
+addi <- data_params$group == "addiction"
+
+# two-sided group comparison (as Hypothesis 2)
+tbf_kr_grp <- BayesFactor::ttestBF(data_params$kR_reval[ctrl], data_params$kR_reval[addi],
+                                   paired = FALSE, rscale = 1/3)
+bf_kr_grp    <- BayesFactor::extractBF(tbf_kr_grp)$bf
+delta_kr_grp <- as.vector(bf_posterior(tbf_kr_grp, iterations = 10000)[, "delta"])
+
+# one-sided: weaker revaluation in the self-identified addiction group (as the Hypothesis 2 follow-up)
+tbf_kr_one <- BayesFactor::ttestBF(data_params$kR_reval[ctrl], data_params$kR_reval[addi],
+                                   paired = FALSE, rscale = 1/3, nullInterval = c(0, Inf))
+bf_kr_one  <- BayesFactor::extractBF(tbf_kr_one)$bf[1]
+
+# association with self-reported addiction
+tbf_kr_bsmas <- BayesFactor::correlationBF(data_params$kR_reval, data_params$bsmas_sum, rscale = 1/3)
+bf_kr_bsmas  <- BayesFactor::extractBF(tbf_kr_bsmas)$bf
+rho_kr_bsmas <- as.vector(bf_posterior(tbf_kr_bsmas, iterations = 10000)[, "rho"])
+
+# group means of revaluation (for reporting direction)
+c(control = mean(data_params$kR_reval[ctrl]), addiction = mean(data_params$kR_reval[addi]))
+```
+
+Group difference in reward-sensitivity revaluation (control − addiction): BF10 = `r fmt_bf(bf_kr_grp)` (`r bf_evidence(bf_kr_grp)`), δ = `r sprintf("%.3f", median(delta_kr_grp))`, 95% CI \[`r sprintf("%.3f", quantile(delta_kr_grp, .025))`, `r sprintf("%.3f", quantile(delta_kr_grp, .975))`\]; one-sided (weaker revaluation in the self-identified addiction group): BF10 = `r fmt_bf(bf_kr_one)` (`r bf_evidence(bf_kr_one)`).
+
+Association with BSMAS: ρ = `r sprintf("%.3f", median(rho_kr_bsmas))`, 95% CI \[`r sprintf("%.3f", quantile(rho_kr_bsmas, .025))`, `r sprintf("%.3f", quantile(rho_kr_bsmas, .975))`\], BF10 = `r fmt_bf(bf_kr_bsmas)` (`r bf_evidence(bf_kr_bsmas)`).
+
+Below, we examine whether participants whose liking decreased more under devaluation also showed a larger reduction in reward sensitivity.
+
+```{r}
+#| label: liking-reward-revaluation
+#| cache: false
+
+# exploratory: does the reduction in liking track the reduction in reward sensitivity?
+ok_lk <- stats::complete.cases(data_params$liking_diff, data_params$kR_reval)
+
+tbf_lk_kr <- BayesFactor::correlationBF(data_params$liking_diff[ok_lk],
+                                        data_params$kR_reval[ok_lk], rscale = 1/3)
+bf_lk_kr  <- BayesFactor::extractBF(tbf_lk_kr)$bf
+rho_lk_kr <- as.vector(bf_posterior(tbf_lk_kr, iterations = 10000)[, "rho"])
+
+sum(ok_lk)
+sprintf("rho = %.3f, 95%% CI [%.3f, %.3f], BF10 = %.3f",
+        median(rho_lk_kr), quantile(rho_lk_kr, .025), quantile(rho_lk_kr, .975), bf_lk_kr)
+```
+
+Association between liking change and reward-sensitivity change: ρ = `r sprintf("%.3f", median(rho_lk_kr))`, 95% CI \[`r sprintf("%.3f", quantile(rho_lk_kr, .025))`, `r sprintf("%.3f", quantile(rho_lk_kr, .975))`\], BF10 = `r fmt_bf(bf_lk_kr)` (`r bf_evidence(bf_lk_kr)`).
+
+##### Effort sensitivity
+
+```{r}
+tbf <- BayesFactor::ttestBF(
+  data_params$kE_baseline,
+  data_params$kE_devalued,
+  paired = TRUE,
+  rscale = 1/3,
+)
+
+bf <- exp(tbf@bayesFactor$bf)
+
+# extract the posterior samples
+posterior_samples <- bf_posterior(tbf, iterations = 10000)
+
+# calculate the mean of the posterior distribution for delta
+estimated_correlation <- mean(posterior_samples[, "delta"])
+estimated_correlation_med <- median(posterior_samples[, "delta"])
+
+# get 95% credible interval
+credible_interval <- quantile(posterior_samples[, "delta"], probs = c(0.025, 0.975))
+
+tbf_chains <- bf_posterior(tbf, iterations = 10000)
+base::summary(tbf_chains)
+plot(tbf_chains[, "delta"])
+```
+
+The ***BF10*** **of `r fmt_bf(bf)`** indicates `r bf_evidence(bf)` that *effort sensitivity* does not differ between the baseline and devalued conditions within subjects. The *95% Credible Interval* of the condition difference ranges from `r sprintf("%.3f", credible_interval[1])` to `r sprintf("%.3f", credible_interval[2])`. The median standardised effect size (baseline − devalued) is **`r sprintf("%.3f", estimated_correlation_med)`**.
+
+Likewise, we can examine differences in free parameters between the self-reported addiction and control group.
+
+##### Reward sensitivity
+
+```{r}
+tbf <- BayesFactor::ttestBF(
+  data_params$kR_baseline[data_params$group == "control"],
+  data_params$kR_baseline[data_params$group == "addiction"],
+  paired = FALSE,
+  rscale = 1/3,
+)
+
+bf <- exp(tbf@bayesFactor$bf)
+
+# extract the posterior samples
+posterior_samples <- bf_posterior(tbf, iterations = 10000)
+
+# calculate the mean of the posterior distribution for delta
+estimated_correlation <- mean(posterior_samples[, "delta"])
+estimated_correlation_med <- median(posterior_samples[, "delta"])
+
+# get 95% credible interval
+credible_interval <- quantile(posterior_samples[, "delta"], probs = c(0.025, 0.975))
+
+tbf_chains <- bf_posterior(tbf, iterations = 10000)
+base::summary(tbf_chains)
+plot(tbf_chains[, "delta"])
+```
+
+The ***BF10*** **of `r fmt_bf(bf)`** indicates `r bf_evidence(bf)` that *reward sensitivity* does not differ between the addiction and control group at baseline. The *95% Credible Interval* of the condition difference ranges from `r sprintf("%.3f", credible_interval[1])` to `r sprintf("%.3f", credible_interval[2])`. The median standardised effect size (control − addiction) is **`r sprintf("%.3f", estimated_correlation_med)`**.
+
+##### Effort sensitivity
+
+```{r}
+tbf <- BayesFactor::ttestBF(
+  data_params$kE_baseline[data_params$group == "addiction"],
+  data_params$kE_baseline[data_params$group == "control"],
+  paired = FALSE,
+  rscale = 1/3,
+)
+
+bf <- exp(tbf@bayesFactor$bf)
+
+# extract the posterior samples
+posterior_samples <- bf_posterior(tbf, iterations = 10000)
+
+# calculate the mean of the posterior distribution for delta
+estimated_correlation <- mean(posterior_samples[, "delta"])
+estimated_correlation_med <- median(posterior_samples[, "delta"])
+
+# get 95% credible interval
+credible_interval <- quantile(posterior_samples[, "delta"], probs = c(0.025, 0.975))
+
+tbf_chains <- bf_posterior(tbf, iterations = 10000)
+base::summary(tbf_chains)
+plot(tbf_chains[, "delta"])
+```
+
+The ***BF10*** **of `r fmt_bf(bf)`** indicates `r bf_evidence(bf)` that *effort sensitivity* does not differ between the addiction and control groups. The *95% Credible Interval* of the condition difference ranges from `r sprintf("%.3f", credible_interval[1])` to `r sprintf("%.3f", credible_interval[2])`. The median standardised effect size (addiction − control) is **`r sprintf("%.3f", estimated_correlation_med)`**.
+
+```{r}
+#| label: fig-difference-params-kekr
+#| fig-cap: "Distributions of effort and reward sensitivity parameters for TikTok and Netflix"
+#| fig-align: center
+#| out-width: "95%"
+
+p_eff <- data_params |>
+  # create a longer format dataset that includes both baseline and devalued data
+  tidyr::pivot_longer(
+    cols = c(kE_baseline, kE_devalued),
+    names_to = "condition_ke",
+    values_to = "effort_sensitivity"
+  ) |>
+  # create plot
+  ggplot2::ggplot(aes(x = effort_sensitivity, fill = condition_ke)) +
+  geom_density(alpha = .7, outline.type = "lower", colour = NA) +
+  theme_bw() +
+  scale_fill_viridis_d(
+    option = "magma", begin = 0.3, end = 0.7, name = NULL,
+    labels = c("kE_baseline" = "Baseline", "kE_devalued" = "Devalued")
+  ) +
+  scale_x_continuous(breaks = seq(0,1,.2), limits = c(0,1)) +
+  scale_y_continuous(breaks = seq(0,2,.5)) +
+  theme(legend.position="right", legend.direction = "vertical") +
+  labs(x = "Effort sensitivity", y = "Density", fill = "Condition")
+
+p_rew <- data_params |>
+  # create a longer format dataset that includes both baseline and devalued data
+  tidyr::pivot_longer(
+    cols = c(kR_baseline, kR_devalued),
+    names_to = "condition_kr",
+    values_to = "reward_sensitivity"
+  ) |>
+  # create plot
+  ggplot2::ggplot(aes(x = reward_sensitivity, fill = condition_kr)) +
+  geom_density(alpha = .7, outline.type = "lower", colour = NA) +
+  theme_bw() +
+  scale_fill_viridis_d(
+    option = "magma", begin = 0.3, end = 0.7, name = NULL,
+    labels = c("kR_baseline" = "Baseline", "kR_devalued" = "Devalued")
+  ) +
+  scale_x_continuous(breaks = seq(0,6,1), limits = c(0, 6)) +
+  scale_y_continuous(breaks = seq(0,1,.2), limits = c(0,0.6)) +
+  labs(x = "Reward sensitivity", y = "Density", fill = "Condition")
+
+# create combined plot
+combined_plot <- ggpubr::ggarrange(
+  p_rew, p_eff,
+  ncol = 2,
+  labels = c("C", "D"),
+  common.legend = TRUE,
+  legend = "right"
+)
+
+saveRDS(combined_plot, file = here::here("output", "rds", "kekr_parameter_distributions_exp2.rds"))
+
+# save the main plot without legend
+ggplot2::ggsave(
+  filename = "kekr_parameter_distributions.png",
+  plot = combined_plot,
+  path = here::here("output", "figures", "experiment2"),
+  dpi = 800, width = 10, height = 5, bg = "white"
+)
+
+combined_plot
+```
+
+### Self-reported addiction correlates
+
+Below, we examine correlations between other computational parameters (effort sensitivity, reward sensitivity) and self-reported levels of social media addiction (TikTok, BSMAS).
+
+We use Bayesian correlations to examine the above.
+
+```{r}
+tbf <- BayesFactor::correlationBF(
+  data_params$kR_baseline,
+  data_params$bsmas_sum,
+  rscale = 1/3
+)
+
+# extract bayesfactor
+bf10 <- extractBF(tbf)$bf
+
+# draw posterior samples
+posterior_samples <- bf_posterior(tbf, iterations = 10000)
+
+# extract rho correlation estimate
+rho_samples <- posterior_samples[, "rho"]
+
+# extract credible interval
+credible_interval <- quantile(posterior_samples[, "rho"], probs = c(0.025, 0.975))
+
+# compute posterior statistics from samples
+rho_mean <- round(mean(rho_samples),3)
+rho_median <- round(median(rho_samples),3)
+rho_sd <- round(sd(rho_samples),3)
+rho_ci <- round(quantile(rho_samples, probs = c(0.025, 0.975)),3)
+```
+
+```{r}
+tbf <- BayesFactor::correlationBF(
+  data_params$kE_baseline,
+  data_params$bsmas_sum,
+  rscale = 1/3
+)
+
+# extract bayesfactor
+bf10 <- extractBF(tbf)$bf
+
+# draw posterior samples
+posterior_samples <- bf_posterior(tbf, iterations = 10000)
+
+# extract rho correlation estimate
+rho_samples <- posterior_samples[, "rho"]
+
+# extract credible interval
+credible_interval <- quantile(posterior_samples[, "rho"], probs = c(0.025, 0.975))
+
+# compute posterior statistics from samples
+rho_mean <- round(mean(rho_samples),3)
+rho_median <- round(median(rho_samples),3)
+rho_sd <- round(sd(rho_samples),3)
+rho_ci <- round(quantile(rho_samples, probs = c(0.025, 0.975)),3)
+```
+
+Same correlations as above but for the devalued condition.
+
+```{r}
+tbf <- BayesFactor::correlationBF(
+  data_params$kR_devalued,
+  data_params$bsmas_sum,
+  rscale = 1/3
+)
+
+# extract bayesfactor
+bf10 <- extractBF(tbf)$bf
+
+# draw posterior samples
+posterior_samples <- bf_posterior(tbf, iterations = 10000)
+
+# extract rho correlation estimate
+rho_samples <- posterior_samples[, "rho"]
+
+# extract credible interval
+credible_interval <- quantile(posterior_samples[, "rho"], probs = c(0.025, 0.975))
+
+# compute posterior statistics from samples
+rho_mean <- round(mean(rho_samples),3)
+rho_median <- round(median(rho_samples),3)
+rho_sd <- round(sd(rho_samples),3)
+rho_ci <- round(quantile(rho_samples, probs = c(0.025, 0.975)),3)
+```
+
+```{r}
+tbf <- BayesFactor::correlationBF(
+  data_params$kE_devalued,
+  data_params$bsmas_sum,
+  rscale = 1/3
+)
+
+# extract bayesfactor
+bf10 <- extractBF(tbf)$bf
+
+# draw posterior samples
+posterior_samples <- bf_posterior(tbf, iterations = 10000)
+
+# extract rho correlation estimate
+rho_samples <- posterior_samples[, "rho"]
+
+# extract credible interval
+credible_interval <- quantile(posterior_samples[, "rho"], probs = c(0.025, 0.975))
+
+# compute posterior statistics from samples
+rho_mean <- round(mean(rho_samples),3)
+rho_median <- round(median(rho_samples),3)
+rho_sd <- round(sd(rho_samples),3)
+rho_ci <- round(quantile(rho_samples, probs = c(0.025, 0.975)),3)
+```
+
+#### Visualisations
+
+```{r}
+
+# acceptance bias (baseline)
+ggplot_a_base <- data_params |>
+  ggplot(aes(x = bsmas_sum, y = a_baseline)) +
+  geom_jitter(aes(fill = group, colour = group),
+    width = 0.45, alpha = 0.85, height = 0.15, size = 2.8, shape = 19, stroke = 0.8
+  ) +
+  # regression line - one per group
+  geom_smooth(aes(group = group, color = group, fill = group),
+    method = "lm", se = TRUE, show.legend = FALSE,
+    linewidth = 1.2, alpha = 0.25,
+    linetype = "solid"
+  ) +
+  # add regression equation - one per group
+  ggpmisc::stat_poly_eq(
+    aes(group = group, color = group,
+        label = paste(..eq.label.., ..rr.label.., sep = "~~~")),
+    formula = y ~ x,
+    label.x = "right",
+    label.y = c(0.95, 0.85),
+    rr.digits = 3,
+    coef.digits = 3,
+    parse = TRUE,
+    size = 3
+  ) +
+  scale_colour_viridis_d(option = "magma", begin = 0.3, end = 0.7, name = "Group", labels = c("Addiction", "No Addiction"),
+                         guide = guide_legend(override.aes = list(size = 3.5, alpha = 1, stroke = 1.2))
+  ) +
+  scale_fill_viridis_d(option = "magma", begin = 0.3, end = 0.7, name = NULL, alpha = 0.4, guide = "none") +
+  labs(x = "Self-reported addiction", y = "Wanting (b)") +
+  scale_y_continuous(breaks = seq(-6, 9, 2), limits = c(-6.5, 9.5), expand = expansion(mult = c(0.02, 0.02))) +
+  scale_x_continuous(breaks = seq(5, 30, 5), limits = c(4, 31), expand = expansion(mult = c(0.02, 0.02))) +
+  theme_custom() +
+  theme(legend.position = c(0.86, 0.80), legend.background = element_blank(), legend.key = element_blank())
+
+# acceptance bias (devalued)
+ggplot_a_deval <- data_params |>
+  ggplot(aes(x = bsmas_sum, y = a_devalued)) +
+  geom_jitter(aes(fill = group, colour = group),
+    width = 0.45, alpha = 0.85, height = 0.15, size = 2.8, shape = 19, stroke = 0.8
+  ) +
+  # regression line - one per group
+  geom_smooth(aes(group = group, color = group, fill = group),
+    method = "lm", se = TRUE, show.legend = FALSE,
+    linewidth = 1.2, alpha = 0.25,
+    linetype = "solid"
+  ) +
+  # add regression equation - one per group
+  ggpmisc::stat_poly_eq(
+    aes(group = group, color = group,
+        label = paste(..eq.label.., ..rr.label.., sep = "~~~")),
+    formula = y ~ x,
+    label.x = "right",
+    label.y = c(0.95, 0.85),
+    rr.digits = 3,
+    coef.digits = 3,
+    parse = TRUE,
+    size = 3
+  ) +
+  scale_colour_viridis_d(option = "magma", begin = 0.3, end = 0.7, name = NULL,
+                         guide = guide_legend(override.aes = list(size = 3.5, alpha = 1, stroke = 1.2))
+  ) +
+  scale_fill_viridis_d(option = "magma", begin = 0.3, end = 0.7, name = NULL, alpha = 0.4, guide = "none") +
+  labs(x = "Self-reported addiction", y = "Wanting (d)") +
+  scale_y_continuous(breaks = seq(-6, 9, 2), limits = c(-6.5, 9.5), expand = expansion(mult = c(0.02, 0.02))) +
+  scale_x_continuous(breaks = seq(5, 30, 5), limits = c(4, 31), expand = expansion(mult = c(0.02, 0.02))) +
+  theme_custom() +
+  theme(legend.position = c(0.86, 0.80), legend.background = element_blank(), legend.key = element_blank())
+
+# reward sensitivity (baseline)
+ggplot_kr_base <- data_params |>
+  ggplot(aes(x = bsmas_sum, y = kR_baseline)) +
+  geom_jitter(aes(fill = group, colour = group),
+    width = 0.45, alpha = 0.85, height = 0.15, size = 2.8, shape = 19, stroke = 0.8
+  ) +
+  # regression line - one per group
+  geom_smooth(aes(group = group, color = group, fill = group),
+    method = "lm", se = TRUE, show.legend = FALSE,
+    linewidth = 1.2, alpha = 0.25,
+    linetype = "solid"
+  ) +
+  # add regression equation - one per group
+  ggpmisc::stat_poly_eq(
+    aes(group = group, color = group,
+        label = paste(..eq.label.., ..rr.label.., sep = "~~~")),
+    formula = y ~ x,
+    label.x = "right",
+    label.y = c(0.95, 0.85),
+    rr.digits = 3,
+    coef.digits = 3,
+    parse = TRUE,
+    size = 3
+  ) +
+  scale_colour_viridis_d(option = "magma", begin = 0.3, end = 0.7, name = NULL,
+                         guide = guide_legend(override.aes = list(size = 3.5, alpha = 1, stroke = 1.2))
+  ) +
+  scale_fill_viridis_d(option = "magma", begin = 0.3, end = 0.7, name = NULL, alpha = 0.4, guide = "none") +
+  labs(x = "Self-reported addiction", y = "Reward sensitivity (b)") +
+  scale_y_continuous(breaks = seq(0, 6, 1), limits = c(0, 7), expand = expansion(mult = c(0.02, 0.02))) +
+  scale_x_continuous(breaks = seq(5, 30, 5), limits = c(4, 31), expand = expansion(mult = c(0.02, 0.02))) +
+  theme_custom() +
+  theme(legend.position = c(0.86, 0.80), legend.background = element_blank(), legend.key = element_blank())
+
+
+# reward sensitivity (devalued)
+ggplot_kr_deval <- data_params |>
+  ggplot(aes(x = bsmas_sum, y = kR_devalued)) +
+  geom_jitter(aes(fill = group, colour = group),
+    width = 0.45, alpha = 0.85, height = 0.15, size = 2.8, shape = 19, stroke = 0.8
+  ) +
+  # regression line - one per group
+  geom_smooth(aes(group = group, color = group, fill = group),
+    method = "lm", se = TRUE, show.legend = FALSE,
+    linewidth = 1.2, alpha = 0.25,
+    linetype = "solid"
+  ) +
+  # add regression equation - one per group
+  ggpmisc::stat_poly_eq(
+    aes(group = group, color = group,
+        label = paste(..eq.label.., ..rr.label.., sep = "~~~")),
+    formula = y ~ x,
+    label.x = "right",
+    label.y = c(0.95, 0.85),
+    rr.digits = 3,
+    coef.digits = 3,
+    parse = TRUE,
+    size = 3
+  ) +
+  scale_colour_viridis_d(option = "magma", begin = 0.3, end = 0.7, name = NULL,
+                         guide = guide_legend(override.aes = list(size = 3.5, alpha = 1, stroke = 1.2))
+  ) +
+  scale_fill_viridis_d(option = "magma", begin = 0.3, end = 0.7, name = NULL, alpha = 0.4, guide = "none") +
+  labs(x = "Self-reported addiction", y = "Reward sensitivity (d)") +
+  scale_y_continuous(breaks = seq(0, 6, 1), limits = c(0, 7), expand = expansion(mult = c(0.02, 0.02))) +
+  scale_x_continuous(breaks = seq(5, 30, 5), limits = c(4, 31), expand = expansion(mult = c(0.02, 0.02))) +
+  theme_custom() +
+  theme(legend.position = c(0.86, 0.80), legend.background = element_blank(), legend.key = element_blank())
+
+# effort sensitivity (baseline)
+ggplot_ke_base <- data_params |>
+  ggplot(aes(x = bsmas_sum, y = kE_baseline)) +
+  geom_jitter(aes(fill = group, colour = group),
+    width = 0.45, alpha = 0.85, height = 0.15, size = 2.8, shape = 19, stroke = 0.8
+  ) +
+  # regression line - one per group
+  geom_smooth(aes(group = group, color = group, fill = group),
+    method = "lm", se = TRUE, show.legend = FALSE,
+    linewidth = 1.2, alpha = 0.25,
+    linetype = "solid"
+  ) +
+  # add regression equation - one per group
+  ggpmisc::stat_poly_eq(
+    aes(group = group, color = group,
+        label = paste(..eq.label.., ..rr.label.., sep = "~~~")),
+    formula = y ~ x,
+    label.x = "right",
+    label.y = c(0.95, 0.85),
+    rr.digits = 3,
+    coef.digits = 3,
+    parse = TRUE,
+    size = 3
+  ) +
+  scale_colour_viridis_d(option = "magma", begin = 0.3, end = 0.7, name = NULL,
+                         guide = guide_legend(override.aes = list(size = 3.5, alpha = 1, stroke = 1.2))
+  ) +
+  scale_fill_viridis_d(option = "magma", begin = 0.3, end = 0.7, name = NULL, alpha = 0.4, guide = "none") +
+  labs(x = "Self-reported addiction", y = "Effort sensitivity (b)") +
+  scale_y_continuous(breaks = seq(0, 1.5, .25), limits = c(0, 1.75), expand = expansion(mult = c(0.02, 0.02))) +
+  scale_x_continuous(breaks = seq(5, 30, 5), limits = c(4, 31), expand = expansion(mult = c(0.02, 0.02))) +
+  theme_custom() +
+  theme(legend.position = c(0.86, 0.80), legend.background = element_blank(), legend.key = element_blank())
+
+# reward sensitivity (devalued)
+ggplot_ke_deval <- data_params |>
+  ggplot(aes(x = bsmas_sum, y = kE_devalued)) +
+  geom_jitter(aes(fill = group, colour = group),
+    width = 0.45, alpha = 0.85, height = 0.15, size = 2.8, shape = 19, stroke = 0.8
+  ) +
+  # regression line - one per group
+  geom_smooth(aes(group = group, color = group, fill = group),
+    method = "lm", se = TRUE, show.legend = FALSE,
+    linewidth = 1.2, alpha = 0.25,
+    linetype = "solid"
+  ) +
+  # add regression equation - one per group
+  ggpmisc::stat_poly_eq(
+    aes(group = group, color = group,
+        label = paste(..eq.label.., ..rr.label.., sep = "~~~")),
+    formula = y ~ x,
+    label.x = "right",
+    label.y = c(0.95, 0.85),
+    rr.digits = 3,
+    coef.digits = 3,
+    parse = TRUE,
+    size = 3
+  ) +
+  scale_colour_viridis_d(option = "magma", begin = 0.3, end = 0.7, name = NULL,
+                         guide = guide_legend(override.aes = list(size = 3.5, alpha = 1, stroke = 1.2))
+  ) +
+  scale_fill_viridis_d(option = "magma", begin = 0.3, end = 0.7, name = NULL, alpha = 0.4, guide = "none") +
+  labs(x = "Self-reported addiction", y = "Effort sensitivity (d)") +
+  scale_y_continuous(breaks = seq(0, 1.5, .25), limits = c(0, 1.75), expand = expansion(mult = c(0.02, 0.02))) +
+  scale_x_continuous(breaks = seq(5, 30, 5), limits = c(4, 31), expand = expansion(mult = c(0.02, 0.02))) +
+  theme_custom() +
+  theme(legend.position = c(0.86, 0.80), legend.background = element_blank(), legend.key = element_blank())
+
+# add plot margins
+
+legend <- ggpubr::get_legend(ggplot_a_base + theme(legend.position = "bottom", legend.direction = "horizontal"))
+
+a_base_m <- ggMarginal(ggplot_a_base + theme(legend.position = "none", axis.title.x = element_blank()),
+                       type = "density", groupColour = FALSE, groupFill = TRUE, margins = "y", alpha = .9, colour = NA)
+a_deval_m <- ggMarginal(ggplot_a_deval + theme(legend.position = "none"),
+                        type = "density", groupColour = FALSE, groupFill = TRUE, margins = "y", alpha = .9, colour = NA)
+kr_base_m <- ggMarginal(ggplot_kr_base + theme(legend.position = "none", axis.title.x = element_blank()),
+                        type = "density", groupColour = FALSE, groupFill = TRUE, margins = "y", alpha = .9, colour = NA)
+kr_deval_m <- ggMarginal(ggplot_kr_deval + theme(legend.position = "none"),
+                         type = "density", groupColour = FALSE, groupFill = TRUE, margins = "y", alpha = .9, colour = NA)
+ke_base_m <- ggMarginal(ggplot_ke_base + theme(legend.position = "none", axis.title.x = element_blank()),
+                        type = "density", groupColour = FALSE, groupFill = TRUE, margins = "y", alpha = .9, colour = NA)
+ke_deval_m <- ggMarginal(ggplot_ke_deval + theme(legend.position = "none"),
+                         type = "density", groupColour = FALSE, groupFill = TRUE, margins = "y", alpha = .9, colour = NA)
+
+# arrange plots
+plots <- cowplot::plot_grid(
+  ggplotify::as.ggplot(a_base_m),
+  ggplotify::as.ggplot(kr_base_m),
+  ggplotify::as.ggplot(ke_base_m),
+  ggplotify::as.ggplot(a_deval_m),
+  ggplotify::as.ggplot(kr_deval_m),
+  ggplotify::as.ggplot(ke_deval_m),
+  ncol = 3, nrow = 2,
+  labels = c("A", "B", "C", "D", "E", "F"),
+  label_fontface = "bold"
+)
+
+# add legend
+combined <- cowplot::plot_grid(
+  plots,
+  legend,
+  ncol = 1,
+  rel_heights = c(1, 0.08)
+)
+
+ggsave(
+  filename = "parameter_sma_correlations.png",
+  plot = combined,
+  path = here::here("output", "figures", "experiment2"),
+  dpi = 800, width = 10, height = 6, bg = "white"
+)
+
+plots
+```
+
+Present Bayesian correlation results.
+
+```{r}
+run_cor_bf <- function(x, y, rscale = 1/3, iterations = 10000) {
+  tbf      <- BayesFactor::correlationBF(x, y, rscale = rscale)
+  bf10     <- BayesFactor::extractBF(tbf)$bf
+  samps    <- bf_posterior(tbf, iterations = iterations)[, "rho"]
+  list(
+    bf     = sprintf("%.3f", bf10),
+    median = sprintf("%.3f", median(samps)),
+    ci_lo  = sprintf("%.3f", quantile(samps, 0.025)),
+    ci_hi  = sprintf("%.3f", quantile(samps, 0.975))
+  )
+}
+
+res_kR_base    <- run_cor_bf(data_params$kR_baseline, data_params$bsmas_sum)
+res_kE_base    <- run_cor_bf(data_params$kE_baseline, data_params$bsmas_sum)
+res_kR_deval   <- run_cor_bf(data_params$kR_devalued, data_params$bsmas_sum)
+res_kE_deval   <- run_cor_bf(data_params$kE_devalued, data_params$bsmas_sum)
+```
+
+At baseline, reward sensitivity (kR) was not significantly correlated with social media addiction scores (BF~10~ = `r res_kR_base$bf`, median ρ = `r res_kR_base$median`, 95% CI \[`r res_kR_base$ci_lo`, `r res_kR_base$ci_hi`\]), nor was effort sensitivity (kE) (BF~10~ = `r res_kE_base$bf`, median ρ = `r res_kE_base$median`, 95% CI \[`r res_kE_base$ci_lo`, `r res_kE_base$ci_hi`\]).
+
+In the devalued condition, reward sensitivity (kR) showed a similar pattern (BF~10~ = `r res_kR_deval$bf`, median ρ = `r res_kR_deval$median`, 95% CI \[`r res_kR_deval$ci_lo`, `r res_kR_deval$ci_hi`\]), as did effort sensitivity (kE) (BF~10~ = `r res_kE_deval$bf`, median ρ = `r res_kE_deval$median`, 95% CI \[`r res_kE_deval$ci_lo`, `r res_kE_deval$ci_hi`\]).
+
+## Experiment 2 Group difference
+
+```{r}
+data_params %>%
+  dplyr::group_by(group) %>%
+  dplyr::summarise(
+    mean = mean(bsmas_sum),
+    sd   = sd(bsmas_sum),
+    n    = dplyr::n()
+  )
+```
+
+Visualise group differences in Bergen Social Media Addiction sum scores.
+
+```{r}
+#| label: fig-bsmas-groups
+#| fig-cap: "BSMAS group difference between addiction and control group"
+#| fig-width: 8
+#| fig-height: 6
+
+# pre-compute condition medians for the median indicator points on the plot
+medians <- data_params |>
+  group_by(group) |>
+  dplyr::summarise(median_val = median(bsmas_sum, na.rm = TRUE))
+
+# density plot overlaid with credible interval bands and median points
+ggplot_bsmas_groups_dens <- data_params |>
+  ggplot2::ggplot(aes(x = bsmas_sum, fill = group, group = group)) +
+  ggplot2::geom_density(alpha = .7, outline.type = "lower", colour = NA) +
+  # add interval bands below the density curve (66%, 95% credible intervals)
+  ggdist::stat_interval(
+    aes(y = -0.015, colour = group),
+    position = position_dodge(width = 0.01),
+    orientation = "horizontal",
+    linewidth = 3,
+    alpha = 0.3,
+    show.legend = FALSE
+  ) +
+  # overlay median points using pre-calculated values to avoid position jitter
+  geom_point(
+    data = medians,
+    aes(x = median_val, y = -0.015, fill = group, colour = group),
+    size = 2,
+    shape = 19,
+    alpha = 1,
+    stroke = 1,
+    position = position_dodge(width = 0.01, orientation = "y"),
+    inherit.aes = FALSE,
+    show.legend = FALSE
+  ) +
+  scale_fill_viridis_d(option = "magma", begin = 0.3, end = 0.7, name = NULL) +
+  scale_colour_viridis_d(option = "magma", begin = 0.3, end = 0.7, name = NULL) +
+  labs(x = "Self-reported Addiction (BSMAS)", y = "Density", fill = "Group") +
+  scale_x_continuous(limits = c(3, 30), breaks = seq(5,25,5)) +
+  scale_y_continuous(limits = c(-0.02, 0.15), breaks = seq(0, 0.15, 0.05)) +
+  theme_custom() +
+  theme(legend.title = element_blank(),
+        legend.position = c(0.1, 0.9),
+        legend.background = element_blank(),
+        legend.key = element_blank())
+
+# save
+ggsave(
+  filename = "bsmas_group_difference.png",
+  plot = ggplot_bsmas_groups_dens,
+  path = here::here("output", "figures", "experiment2"),
+  dpi = 800, width = 8, height = 6, bg = "white"
+)
+```
+
+```{r}
+#| label: fig-severity-groups
+#| fig-width: 14
+#| fig-height: 6
+
+medians_wsas <- data_params |>
+  dplyr::group_by(group) |>
+  dplyr::summarise(median_val = median(wsas5_sum))
+
+ggplot_wsas_groups_dens <- data_params |>
+  ggplot2::ggplot(aes(x = wsas5_sum, fill = group, group = group)) +
+  ggplot2::geom_density(alpha = .7, outline.type = "lower", colour = NA, bounds = c(0, 40)) +
+  ggdist::stat_interval(aes(y = -0.015, colour = group), position = position_dodge(width = 0.03),
+                        orientation = "horizontal", linewidth = 3, alpha = 0.3, show.legend = FALSE) +
+  geom_point(data = medians_wsas, aes(x = median_val, y = -0.015, colour = group), size = 2,
+             position = position_dodge(width = 0.03, orientation = "y"), inherit.aes = FALSE, show.legend = FALSE) +
+  geom_vline(xintercept = c(10, 20), linetype = "dashed", colour = "grey40") +
+  scale_fill_viridis_d(option = "magma", begin = 0.3, end = 0.7, name = NULL) +
+  scale_colour_viridis_d(option = "magma", begin = 0.3, end = 0.7, name = NULL) +
+  labs(x = "Functional impairment due to TikTok use (WSAS)", y = "Density") +
+  scale_x_continuous(limits = c(0, 40), breaks = seq(0, 40, 10)) +
+  scale_y_continuous(limits = c(-0.05, NA)) +
+  theme_custom() +
+  theme(legend.position = "none")
+
+fig_s29 <- (ggplot_bsmas_groups_dens + geom_vline(xintercept = 19, linetype = "dashed", colour = "grey40")) +
+  ggplot_wsas_groups_dens + patchwork::plot_annotation(tag_levels = "A")
+
+ggsave(filename = "severity_group_distributions.png", plot = fig_s29,
+       path = here::here("output", "figures", "experiment2"), dpi = 800, width = 14, height = 6, bg = "white")
+```
+
+Tests of group differences are presented below.
+
+```{r}
+bf_result <- BayesFactor::ttestBF(data_params$bsmas_sum[data_params$group == "addiction"], data_params$bsmas_sum[data_params$group == "control"],
+                           rscale = 1/3)
+
+# extract results
+bf_value <- extractBF(bf_result)[1, "bf"]
+bf_value
+
+# extract the posterior samples
+posterior_samples <- bf_posterior(bf_result, iterations = 10000)
+
+# get median effect size
+median_effect <- median(posterior_samples[, "delta"])
+
+# get 95% credible interval
+credible_interval <- quantile(posterior_samples[, "delta"], probs = c(0.025, 0.975))
+```
+
+The ***BF10*** **of `r fmt_bf(bf_value)`** for the difference in BSMAS scores between the addiction and control group indicates `r bf_evidence(bf_value)`. The median standardised effect size (addiction − control) is **`r sprintf("%.3f", median_effect)`**, with a *95% Credible Interval* from `r sprintf("%.3f", credible_interval[1])` to `r sprintf("%.3f", credible_interval[2])`.
+
+### Robustness to standardisation
+
+Wanting and liking ratings are provided on different scales. To examine whether our conclusions are changed when these quantities are standardised prior to computing the wanting-liking dissociation score, we repeat the analyses with standardised scores.We also assess the reliability of liking across its two ratings (after 2.5 and 5 minutes), whether liking declined from the first to the second rating (hedonic adaptation), and how closely anticipated value (acceptance bias) corresponds to experienced value (liking).
+
+```{r}
+#| label: standardisation-exp2
+#| cache: false
+
+bf_post_summary <- function(tbf, par) {
+  post <- bf_posterior(tbf, iterations = 10000)[, par]
+  sprintf("BF10 = %.3f; %s = %.3f [%.3f, %.3f]", BayesFactor::extractBF(tbf)$bf[1], par,
+          median(post), quantile(post, .025), quantile(post, .975))
+}
+stopifnot(all(c("liking_1_b", "liking_2_b", "liking_1_d", "liking_2_d") %in% names(data_params)))
+ctrl <- data_params$group == "control"; addi <- data_params$group == "addiction"
+
+# scale of the components and robustness of the group comparison / BSMAS association
+comp2 <- data_params[, c("a_baseline", "a_devalued", "liking_b", "liking_d")]
+round(sapply(comp2, function(x) c(mean = mean(x), sd = sd(x), min = min(x), max = max(x))), 3)
+rbind(
+  group_raw = bf_post_summary(BayesFactor::ttestBF(data_params$wl_baseline[ctrl],   data_params$wl_baseline[addi],   rscale = 1/3), "delta"),
+  group_z   = bf_post_summary(BayesFactor::ttestBF(data_params$wl_baseline_z[ctrl], data_params$wl_baseline_z[addi], rscale = 1/3), "delta"),
+  bsmas_raw = bf_post_summary(BayesFactor::correlationBF(data_params$wl_baseline,   data_params$bsmas_sum, rscale = 1/3), "rho"),
+  bsmas_z   = bf_post_summary(BayesFactor::correlationBF(data_params$wl_baseline_z, data_params$bsmas_sum, rscale = 1/3), "rho")
+)
+
+# reliability of liking across the two ratings (2.5 and 5 min)
+icc_tab <- function(x) {
+  r <- psych::ICC(x)$results
+  r[r$type %in% c("ICC3", "ICC3k"), c("type", "ICC", "lower bound", "upper bound")]
+}
+list(baseline = icc_tab(data_params[, c("liking_1_b", "liking_2_b")]),
+     devalued = icc_tab(data_params[, c("liking_1_d", "liking_2_d")]))
+
+# hedonic adaptation: change from 2.5 to 5 min (negative = decline)
+chg_b <- data_params$liking_2_b - data_params$liking_1_b
+chg_d <- data_params$liking_2_d - data_params$liking_1_d
+rbind(
+  change_baseline        = bf_post_summary(BayesFactor::ttestBF(chg_b, mu = 0, rscale = 1/3), "delta"),
+  change_devalued        = bf_post_summary(BayesFactor::ttestBF(chg_d, mu = 0, rscale = 1/3), "delta"),
+  baseline_vs_devalued   = bf_post_summary(BayesFactor::ttestBF(chg_b, chg_d, paired = TRUE, rscale = 1/3), "delta"),
+  # faster decline in self-identified addiction would fit a tolerance-like account (control − addiction)
+  group_change_baseline  = bf_post_summary(BayesFactor::ttestBF(chg_b[ctrl], chg_b[addi], rscale = 1/3), "delta")
+)
+
+# anticipated vs experienced value
+rbind(
+  baseline = bf_post_summary(BayesFactor::correlationBF(data_params$a_baseline, data_params$liking_b, rscale = 1/3), "rho"),
+  devalued = bf_post_summary(BayesFactor::correlationBF(data_params$a_devalued, data_params$liking_d, rscale = 1/3), "rho")
+)
+```
+
+```{r}
+# values to three decimals, and reliability of the liking ratings
+icc3 <- function(x) {
+  r <- psych::ICC(x)$results
+  r <- r[r$type %in% c("ICC3", "ICC3k"), ]
+  sprintf("%s = %.3f [%.3f, %.3f]", r$type, r$ICC, r$`lower bound`, r$`upper bound`)
+}
+sapply(data_params[, c("a_baseline", "a_devalued", "liking_b", "liking_d")],
+       function(x) sprintf("M = %.3f, SD = %.3f, range %.3f to %.3f", mean(x), sd(x), min(x), max(x)))
+list(baseline = icc3(data_params[, c("liking_1_b", "liking_2_b")]),
+     devalued = icc3(data_params[, c("liking_1_d", "liking_2_d")]))
+```
+
+We also examine engagement with the task in each condition, using the proportion of failed accepted challenges, the effort exerted relative to the effort required, and decision times.
+
+```{r}
+#| label: task-engagement-exp2
+#| cache: false
+
+ids_anon <- data_params$subj_id
+stopifnot(!anyNA(ids_anon))
+groups2 <- data.frame(subj_id = ids_anon, group = data_params$group)
+
+trials2_eng <- data$game |>
+  dplyr::filter(phase == "game", task_condition %in% c("baseline", "devalued"),
+                subj_id %in% ids_anon)
+stopifnot(dplyr::n_distinct(trials2_eng$subj_id) == nrow(data_params))
+
+# RT bounds in the recorded units (Experiment 1: milliseconds)
+rt_ok <- trials2_eng$rt[which(trials2_eng$rt != 999)]
+quantile(rt_ok, c(0, .01, .5, .99, 1))
+rt_bounds <- c(200, 10000) * if (median(rt_ok) < 100) 1/1000 else 1
+
+eng2 <- trials2_eng |>
+  dplyr::group_by(subj_id, task_condition) |>
+  dplyr::summarise(
+    fail   = mean((goalClicks - clicks)[choice == 1] > 0, na.rm = TRUE),
+    rt_med = median(rt[which(rt != 999 & rt >= rt_bounds[1] & rt <= rt_bounds[2])]),
+    .groups = "drop") |>
+  tidyr::pivot_wider(names_from = task_condition, values_from = c(fail, rt_med)) |>
+  dplyr::left_join(groups2, by = "subj_id")
+
+# participants lost per variable (missing or infinite); should be 0 or close to it
+vapply(dplyr::select(eng2, dplyr::starts_with(c("fail_", "rt_med_"))), function(x) sum(!is.finite(x)), numeric(1))
+eng2 <- dplyr::filter(eng2, dplyr::if_all(dplyr::starts_with(c("fail_", "rt_med_")), is.finite))
+
+round(c(n = nrow(eng2), no_fail_baseline = mean(eng2$fail_baseline == 0), no_fail_devalued = mean(eng2$fail_devalued == 0)), 3)
+
+g_c <- eng2$group == "control"; g_a <- eng2$group == "addiction"
+rbind(
+  fail_condition  = bf_post_summary(BayesFactor::ttestBF(eng2$fail_baseline,   eng2$fail_devalued,   paired = TRUE, rscale = 1/3), "delta"),
+  rt_condition    = bf_post_summary(BayesFactor::ttestBF(eng2$rt_med_baseline, eng2$rt_med_devalued, paired = TRUE, rscale = 1/3), "delta"),
+  fail_group_base = bf_post_summary(BayesFactor::ttestBF(eng2$fail_baseline[g_c],   eng2$fail_baseline[g_a],   rscale = 1/3), "delta"),
+  rt_group_base   = bf_post_summary(BayesFactor::ttestBF(eng2$rt_med_baseline[g_c], eng2$rt_med_baseline[g_a], rscale = 1/3), "delta")
+)
+```
