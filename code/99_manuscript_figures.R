@@ -54,9 +54,9 @@ p2 <- ggplot() +
   theme(plot.margin = margin(b = 20))
 
 ggarrange(p2, p1,
-  labels = c("A", "B"),
-  ncol = 1,
-  font.label = list(size = 14, face = "bold")
+          labels = c("A", "B"),
+          ncol = 1,
+          font.label = list(size = 14, face = "bold")
 ) |>
   ggplot2::ggsave(
     path = here::here("output", "figures", "manuscript"), filename = "fig1_experimental_procedures.png",
@@ -74,8 +74,8 @@ ggpubr::ggarrange(
   gg_want_exp1 + axis_theme + ggplot2::scale_x_continuous(breaks = c(-6, -3, 0, 3, 6), limits = c(-6, 6)),
   gg_want_exp2 + axis_theme + ggplot2::scale_x_continuous(breaks = c(-6, -3, 0, 3, 6), limits = c(-6, 6)),
   gg_want_group_exp2 + axis_theme + ggplot2::scale_x_continuous(breaks = c(-6, -3, 0, 3, 6), limits = c(-6, 6)),
-  gg_wantlike_exp1 + axis_theme + ggplot2::scale_x_continuous(breaks = c(-4, -2, 0, 2, 4), limits = c(-4, 4)),
-  gg_wantlike_exp2 + axis_theme + ggplot2::scale_x_continuous(breaks = c(-4, -2, 0, 2, 4), limits = c(-4, 4)),
+  gg_wantlike_exp1 + axis_theme + ggplot2::scale_x_continuous(breaks = c(-4, -2, 0, 2, 4), limits = c(-5, 5)) + labs(x = "Wanting-liking dissociation (z)"),
+  gg_wantlike_exp2 + axis_theme + ggplot2::scale_x_continuous(breaks = c(-4, -2, 0, 2, 4), limits = c(-5, 5)) + labs(x = "Wanting-liking dissociation (z)"),
   gg_devalsens_exp2 + axis_theme + ggplot2::scale_x_continuous(breaks = c(-6, -3, 0, 3, 6)),
   align = "hv",
   labels = c("A", "B", "C", "D", "E", "F"),
@@ -84,7 +84,7 @@ ggpubr::ggarrange(
   ggplot2::ggsave(
     path = here::here("output", "figures", "manuscript"),
     filename = "fig2_signature_distributions.png",
-    device = "png", width = 18, height = 14, dpi = 1000, bg = "white"
+    device = "png", width = 20, height = 12, dpi = 1000, bg = "white"
   )
 
 # Fig. 3: correlations between neurocognitive signatures of addiction and self-reported addiction
@@ -95,8 +95,8 @@ axis_theme <- ggplot2::theme(
 )
 
 ggpubr::ggarrange(
-  gg_wantbsmas_exp1 + axis_theme + ggplot2::scale_x_continuous(breaks = c(-4, -2, 0, 2, 4), limits = c(-5, 5)),
-  gg_wantbsmas_exp2 + axis_theme + ggplot2::scale_x_continuous(breaks = c(-4, -2, 0, 2, 4), limits = c(-5, 5)) + labs(x = "Wanting"),
+  gg_wantbsmas_exp1 + axis_theme + ggplot2::scale_x_continuous(breaks = c(-4, -2, 0, 2, 4), limits = c(-6.5, 6.5)),
+  gg_wantbsmas_exp2 + axis_theme + ggplot2::scale_x_continuous(breaks = c(-4, -2, 0, 2, 4), limits = c(-6.5, 6.5)) + labs(x = "Wanting"),
   gg_wlbsmas_exp1 + axis_theme + ggplot2::scale_x_continuous(breaks = c(-4, -2, 0, 2, 4), limits = c(-5, 5)) + labs(x = "Wanting-liking dissociation (z)"),
   gg_wlbsmas_exp2 + axis_theme + ggplot2::scale_x_continuous(breaks = c(-4, -2, 0, 2, 4), limits = c(-5, 5)) + labs(x = "Wanting-liking dissociation (z)"),
   gg_dsbsmas_exp2 + axis_theme + ggplot2::scale_x_continuous(breaks = c(-8, -4, 0, 4, 8)),
@@ -140,3 +140,4 @@ ggpubr::ggarrange(
     path = here::here("output", "figures", "manuscript"), filename = "figS27_parameter_estimates.png",
     device = "png", width = 12, height = 4, dpi = 800, bg = "white"
   )
+
